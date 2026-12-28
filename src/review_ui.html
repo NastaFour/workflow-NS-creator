@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Workflow Creator — Local Review Studio</title>
+  <style>
+    :root {
+      --bg: #0f1318;
+      --panel: #171d25;
+      --panel-elev: #1e2630;
+      --border: #2b3544;
+      --text: #e8edf4;
+      --muted: #98a6b8;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --danger: #f87171;
+      --radius: 12px;
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      line-height: 1.5;
+    }
+
+    header {
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      padding: 18px 28px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 1.15rem;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+
+    .brand span {
+      font-size: 0.85rem;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    .timing-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 0.85rem;
+    }
+
+    .pill {
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--panel-elev);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-family: var(--mono);
+    }
+
+    main {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 24px 28px 48px;
+      display: grid;
+      gap: 24px;
+    }
+
+    .section-title {
+      margin: 0 0 12px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+
+    .finalists-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 18px;
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      transition: border-color 0.15s ease;
+    }
+
+    .card.selected {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px var(--accent);
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .badge {
+      font-size: 0.75rem;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .card h2 {
+      margin: 0;
+      font-size: 1rem;
+      font-family: var(--mono);
+    }
+
+    iframe.preview-frame {
+      width: 100%;
+      height: 220px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #0a0d11;
+    }
+
+    .empty-preview {
+      height: 220px;
+      border: 1px dashed var(--border);
+      border-radius: 8px;
+      display: grid;
+      place-items: center;
+      color: var(--muted);
+      font-size: 0.85rem;
+      text-align: center;
+      padding: 12px;
+    }
+
+    .scores {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      font-size: 0.82rem;
+      font-family: var(--mono);
+    }
+
+    .score-cell {
+      background: var(--panel-elev);
+      border-radius: 6px;
+      padding: 6px 10px;
+      display: flex;
+      justify-content: space-between;
+    }
+
+    .score-cell span:first-child { color: var(--muted); }
+
+    button, .btn {
+      font-family: var(--font);
+      font-size: 0.9rem;
+      font-weight: 600;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      padding: 9px 14px;
+      cursor: pointer;
+      background: var(--panel-elev);
+      color: var(--text);
+    }
+
+    button.primary {
+      background: var(--accent);
+      color: #08121b;
+      border-color: var(--accent);
+    }
+
+    button.select-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    details.diagnostics {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 18px;
+    }
+
+    details.diagnostics summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .diag-body {
+      margin-top: 12px;
+      color: var(--muted);
+      font-size: 0.88rem;
+      display: grid;
+      gap: 6px;
+    }
+
+    form.feedback-panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+      display: grid;
+      gap: 16px;
+    }
+
+    .scope-group {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 12px;
+    }
+
+    label.scope-option {
+      border: 1px solid var(--border);
+      background: var(--panel-elev);
+      border-radius: 8px;
+      padding: 12px 14px;
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+      cursor: pointer;
+    }
+
+    label.scope-option strong {
+      display: block;
+      font-size: 0.92rem;
+    }
+
+    label.scope-option small {
+      color: var(--muted);
+      font-size: 0.8rem;
+    }
+
+    textarea {
+      width: 100%;
+      min-height: 92px;
+      resize: vertical;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0c1015;
+      color: var(--text);
+      padding: 10px 12px;
+      font-family: var(--font);
+      font-size: 0.92rem;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .status {
+      font-size: 0.88rem;
+      font-family: var(--mono);
+      color: var(--muted);
+    }
+
+    .status.ok { color: var(--ok); }
+    .status.err { color: var(--danger); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>Workflow Creator — Review Studio</h1>
+      <span id="run-meta">Loading run...</span>
+    </div>
+    <div class="timing-bar">
+      <div class="pill" id="eta-pill">ETA: --</div>
+      <div class="pill" id="elapsed-pill">Review time: 0s</div>
+    </div>
+  </header>
+
+  <main>
+    <section>
+      <h2 class="section-title">Passing Finalists (Up to 3)</h2>
+      <div id="finalists" class="finalists-grid"></div>
+    </section>
+
+    <details id="diag-drawer" class="diagnostics">
+      <summary>6-Axis Diagnostic Summary</summary>
+      <div class="diag-body" id="diag-content"></div>
+    </details>
+
+    <form id="feedback-form" class="feedback-panel">
+      <h2 class="section-title" style="margin:0;">Decision & Feedback</h2>
+
+      <div class="scope-group">
+        <label class="scope-option">
+          <input type="radio" name="feedback_scope" value="exemplar_tweak" required checked>
+          <span>
+            <strong>Exemplar Tweak</strong>
+            <small>Applies only to this deliverable, without changing reusable workflow rules.</small>
+          </span>
+        </label>
+        <label class="scope-option">
+          <input type="radio" name="feedback_scope" value="workflow_rule" required>
+          <span>
+            <strong>Reusable Workflow Rule</strong>
+            <small>Applies to all future runs compiled or executed by this workflow.</small>
+          </span>
+        </label>
+      </div>
+
+      <textarea id="notes" placeholder="Share what you liked or what should change in the next round..."></textarea>
+
+      <div class="actions">
+        <label style="display:flex;align-items:center;gap:8px;font-size:0.9rem;color:var(--muted);">
+          <input type="checkbox" id="another-round">
+          Request another iteration before exporting
+        </label>
+        <div style="display:flex;align-items:center;gap:12px;">
+          <span id="status-msg" class="status"></span>
+          <button type="submit" class="primary">Submit Feedback</button>
+        </div>
+      </div>
+    </form>
+  </main>
+
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get("token") || "";
+    const startedAt = Date.now();
+    let selectedWinner = "";
+
+    const runMeta = document.getElementById("run-meta");
+    const etaPill = document.getElementById("eta-pill");
+    const elapsedPill = document.getElementById("elapsed-pill");
+    const finalistsEl = document.getElementById("finalists");
+    const diagDrawer = document.getElementById("diag-drawer");
+    const diagContent = document.getElementById("diag-content");
+    const statusMsg = document.getElementById("status-msg");
+    const form = document.getElementById("feedback-form");
+
+    function updateElapsed() {
+      const secs = Math.floor((Date.now() - startedAt) / 1000);
+      elapsedPill.textContent = `Review time: ${secs}s`;
+    }
+    setInterval(updateElapsed, 1000);
+
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+
+    function renderFinalists(list) {
+      finalistsEl.textContent = "";
+      if (!list.length) {
+        finalistsEl.appendChild(el("div", "empty-preview", "No passing finalists yet for this run."));
+        return;
+      }
+      if (!selectedWinner) selectedWinner = list[0].candidate_id;
+
+      list.forEach((item) => {
+        const card = el("article", "card" + (selectedWinner === item.candidate_id ? " selected" : ""));
+        const head = el("div", "card-head");
+        head.appendChild(el("h2", "", item.candidate_id));
+        head.appendChild(el("span", "badge", item.label));
+        card.appendChild(head);
+
+        const firstArtifact = (item.artifacts || [])[0];
+        if (firstArtifact) {
+          const frame = document.createElement("iframe");
+          frame.className = "preview-frame";
+          frame.setAttribute("sandbox", "allow-scripts");
+          frame.setAttribute("title", `Preview ${item.candidate_id}`);
+          const safeArt = firstArtifact.replace(/^\/+/, "");
+          frame.src = `/__artifacts/${encodeURIComponent(item.candidate_id)}/${safeArt}?token=${encodeURIComponent(token)}`;
+          card.appendChild(frame);
+        } else {
+          card.appendChild(el("div", "empty-preview", "No preview artifact attached."));
+        }
+
+        const scores = el("div", "scores");
+        const pairs = [
+          ["func", Number(item.scores.functional).toFixed(2)],
+          ["craft", Number(item.scores.aesthetic).toFixed(2)],
+          ["align", Number(item.scores.alignment).toFixed(2)],
+          ["tokens", String(item.scores.tokens_est)],
+        ];
+        pairs.forEach(([k, v]) => {
+          const cell = el("div", "score-cell");
+          cell.appendChild(el("span", "", k));
+          cell.appendChild(el("span", "", v));
+          scores.appendChild(cell);
+        });
+        card.appendChild(scores);
+
+        const selectBtn = el(
+          "button",
+          "select-btn" + (selectedWinner === item.candidate_id ? " active" : ""),
+          selectedWinner === item.candidate_id ? "Selected Winner" : "Select Candidate",
+        );
+        selectBtn.type = "button";
+        selectBtn.addEventListener("click", () => {
+          selectedWinner = item.candidate_id;
+          renderFinalists(list);
+        });
+        card.appendChild(selectBtn);
+        finalistsEl.appendChild(card);
+      });
+    }
+
+    async function loadState() {
+      const res = await fetch("/__api/state", { headers: { "X-WC-Token": token } });
+      if (!res.ok) {
+        statusMsg.className = "status err";
+        statusMsg.textContent = `Access denied (${res.status})`;
+        return;
+      }
+      const data = await res.json();
+      runMeta.textContent = `run: ${data.run_id}`;
+      etaPill.textContent = `ETA: ${data.eta.compute_min_secs}-${data.eta.compute_max_secs}s · ${data.eta.expected_checkpoints}`;
+      renderFinalists(data.finalists || []);
+
+      diagDrawer.style.display = data.diagnostic_enabled ? "block" : "none";
+      diagContent.textContent = "";
+      (data.finalists || []).forEach((f) => {
+        diagContent.appendChild(
+          el(
+            "div",
+            "",
+            `${f.candidate_id} (${f.label}) — stage0: ${f.scores.stage0_pass ? "PASS" : "FAIL"}, pass@1: ${Number(f.scores.stage1_pass1).toFixed(2)}, pass^3: ${f.scores.reliability_pass3 ?? "pending"}`,
+          ),
+        );
+      });
+    }
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const scopeEl = form.querySelector('input[name="feedback_scope"]:checked');
+      if (!selectedWinner) {
+        statusMsg.className = "status err";
+        statusMsg.textContent = "Select a finalist first.";
+        return;
+      }
+      const payload = {
+        winner_id: selectedWinner,
+        feedback_scope: scopeEl ? scopeEl.value : "exemplar_tweak",
+        notes: document.getElementById("notes").value.trim(),
+        active_human_review_ms: Math.max(0, Date.now() - startedAt),
+        request_another_round: document.getElementById("another-round").checked,
+      };
+      const res = await fetch("/__api/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-WC-Token": token,
+        },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        statusMsg.className = "status ok";
+        statusMsg.textContent = "Feedback saved.";
+      } else {
+        statusMsg.className = "status err";
+        statusMsg.textContent = `Submit failed (${res.status})`;
+      }
+    });
+
+    loadState().catch(() => {
+      statusMsg.className = "status err";
+      statusMsg.textContent = "Failed to load review state.";
+    });
+  </script>
+</body>
+</html>

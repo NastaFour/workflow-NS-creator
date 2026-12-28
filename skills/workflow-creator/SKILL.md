@@ -35,21 +35,36 @@ workflow-creator doctor --json
 
 Inspects `node`, `python`, `cargo`, `agy`, `engram`, `GEMINI_API_KEY`, Chromium/Edge, and `skillsGV` / `NastaFour/prompt-shield` scripts via `$SKILLS_GV_ROOT`, `~/.agents/skills/`, and `~/.gemini/skills/`.
 
-### 2. Compile Mode (`init` -> Research -> `export`)
+### 2. Compile Mode (`init` -> `compile --step` -> `eval` -> `review` -> `export`)
 
 1.  Gather the goal, non-goals, references, and target export directory (up to 5 questions).
 2.  Initialize a specification file:
     ```bash
     workflow-creator init --slug <kebab-slug> --pack <web-localhost|assisted-external|roblox-vfx> --out <spec.json> --json
     ```
-3.  Scan external references through `NastaFour/prompt-shield` before reading them.
-4.  Export the validated standalone bundle outside the compiler directory:
+3.  Advance the resumable host-bridge loop one step at a time (each step emits `{ status, run_id, iter, next_action, eta, payload }`):
+    ```bash
+    workflow-creator compile --spec <spec.json> --run-id <run-id> --step [--resume-payload <file.json>] --json
+    ```
+    *   Scan external references through `NastaFour/prompt-shield` before resuming from `research_scan`.
+    *   When `spawn_grader` is yielded, dispatch the 4 isolated read-only personas under `agents/` (`grader-functional.md`, `grader-aesthetic.md`, `grader-alignment.md`, `comparator-ab.md`).
+4.  Run deterministic candidate checks (`stage 0` static security/hermeticity, `stage 1` `evals/evals.json` assertions):
+    ```bash
+    workflow-creator eval --spec <spec.json> --candidate <candidate-dir> --stage 0 --json
+    workflow-creator eval --spec <spec.json> --candidate <candidate-dir> --stage 1 --json
+    ```
+5.  Open the `127.0.0.1` Review Studio (or pass `--headless [--feedback-file <file.json>]` over SSH):
+    ```bash
+    workflow-creator review --run-id <run-id> --pack <pack> [--headless] --json
+    ```
+6.  Export the validated standalone bundle outside the compiler directory:
     ```bash
     workflow-creator export --spec <spec.json> --run-id <run-id> --target <export-parent-dir> --force --json
     ```
-    *   Exit `0`: bundle exported and verified.
+    *   Exit `0`: success.
+    *   Exit `1`: runtime or Stage-1 evaluation failure.
     *   Exit `2`: invalid specification or CLI arguments.
-    *   Exit `3`: `SECURITY_BLOCKED` — resolve reported findings before retrying.
+    *   Exit `3`: `SECURITY_BLOCKED` or `QUARANTINED` — resolve findings before retrying.
     *   Exit `4`: circuit breaker reached (`FAILED_BUDGET` or `STAGNATED`).
 
 ### 3. Run & Evolve Modes (Inside Exported Bundles)

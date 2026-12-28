@@ -6,9 +6,11 @@
 //! - [`host_port`]: Portable `doctor()` lookup chain for host tools, `skillsGV`, and `NastaFour/prompt-shield`.
 //! - [`export`]: Same-volume staging exporter, static security/hermeticity gate, and `--update-scripts`.
 //! - [`eval`]: Staged 6-axis evaluation funnel, stall detection, A/B tie-breaking, and `pass^3`.
+//! - [`review_ui`]: Local `127.0.0.1` `axum` Review Studio with Host/token/path-traversal guards.
 
 pub mod eval;
 pub mod export;
 pub mod host_port;
+pub mod review_ui;
 pub mod schema;
 pub mod state;

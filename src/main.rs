@@ -5,9 +5,14 @@ use std::process::ExitCode;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 
+use workflow_creator::eval::{run_stage0, run_stage1};
 use workflow_creator::export::{export_bundle, ExportError, ExportOptions};
-use workflow_creator::host_port::run_doctor;
-use workflow_creator::schema::{validate_spec, SchemaError, WorkflowSpec};
+use workflow_creator::host_port::{compile_step, run_doctor, HostPortError};
+use workflow_creator::review_ui::{run_headless_review, start_review_server, ReviewStatePayload};
+use workflow_creator::schema::{
+    resolve_os_appdata_dir, validate_spec, EvalsSpec, SchemaError, WorkflowSpec,
+};
+use workflow_creator::state::static_eta_prior;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -22,7 +27,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Inspect local toolchains, skillsGV validators, and NastaFour/prompt-shield.
+    /// Inspect local toolchains, skillsGV validators, CLI workers, and NastaFour/prompt-shield.
     Doctor {
         #[arg(long)]
         json: bool,
@@ -37,6 +42,45 @@ enum Commands {
         out: PathBuf,
         #[arg(long)]
         target: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Advance the yield/resume workflow compilation state machine by one step.
+    Compile {
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long, default_value = "default-run")]
+        run_id: String,
+        #[arg(long)]
+        step: bool,
+        #[arg(long)]
+        resume_payload: Option<PathBuf>,
+        #[arg(long)]
+        headless: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run deterministic Stage 0 or Stage 1 evaluation checks on a candidate directory.
+    Eval {
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long)]
+        candidate: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        stage: u8,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Launch the 127.0.0.1 Review Studio or run headless feedback collection.
+    Review {
+        #[arg(long)]
+        run_id: String,
+        #[arg(long, default_value = "web-localhost")]
+        pack: String,
+        #[arg(long)]
+        headless: bool,
+        #[arg(long)]
+        feedback_file: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -59,7 +103,15 @@ enum Commands {
     },
 }
 
-fn run(cli: Cli) -> Result<u8, anyhow::Error> {
+fn load_spec_file(path: &PathBuf) -> Result<WorkflowSpec, anyhow::Error> {
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let spec: WorkflowSpec = serde_json::from_str(&raw)
+        .with_context(|| format!("invalid JSON in {}", path.display()))?;
+    Ok(spec)
+}
+
+async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
     match cli.command {
         Commands::Doctor { json } => {
             let report = run_doctor();
@@ -71,6 +123,7 @@ fn run(cli: Cli) -> Result<u8, anyhow::Error> {
                 println!("cargo: {}", report.cargo.found);
                 println!("agy: {}", report.agy.found);
                 println!("engram: {}", report.engram.found);
+                println!("cli-workers: {}", report.cli_workers.join(", "));
                 println!(
                     "prompt-shield: {}",
                     report.skills_gv.prompt_shield.is_some()
@@ -107,6 +160,176 @@ fn run(cli: Cli) -> Result<u8, anyhow::Error> {
             } else {
                 println!("Created spec: {}", out.display());
             }
+            Ok(0)
+        }
+        Commands::Compile {
+            spec,
+            run_id,
+            step: _,
+            resume_payload,
+            headless: _,
+            json,
+        } => {
+            let parsed_spec = load_spec_file(&spec)?;
+            let appdata = resolve_os_appdata_dir()?;
+            let resume = match resume_payload {
+                Some(path) => {
+                    let raw = fs::read_to_string(&path)
+                        .with_context(|| format!("failed to read {}", path.display()))?;
+                    Some(serde_json::from_str(&raw)?)
+                }
+                None => None,
+            };
+            match compile_step(&appdata, &parsed_spec, &run_id, resume) {
+                Ok(envelope) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&envelope)?);
+                    } else {
+                        println!(
+                            "status={} run_id={} iter={} next={:?}",
+                            envelope.status, envelope.run_id, envelope.iter, envelope.next_action
+                        );
+                    }
+                    Ok(0)
+                }
+                Err(HostPortError::Schema(err)) => {
+                    eprintln!("schema error: {err}");
+                    Ok(2)
+                }
+                Err(HostPortError::Quarantined { coordinates }) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "status": "QUARANTINED",
+                                "coordinates": coordinates,
+                            }))?
+                        );
+                    } else {
+                        eprintln!("QUARANTINED: {coordinates:?}");
+                    }
+                    Ok(3)
+                }
+                Err(HostPortError::CircuitBreaker(status)) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "status": status,
+                            }))?
+                        );
+                    } else {
+                        eprintln!("circuit breaker triggered: {status:?}");
+                    }
+                    Ok(4)
+                }
+                Err(err) => Err(err.into()),
+            }
+        }
+        Commands::Eval {
+            spec,
+            candidate,
+            stage,
+            json,
+        } => {
+            let parsed_spec = load_spec_file(&spec)?;
+            if let Err(err) = validate_spec(&parsed_spec) {
+                eprintln!("schema error: {err}");
+                return Ok(2);
+            }
+            match stage {
+                0 => {
+                    let res = run_stage0(&candidate, &parsed_spec.workflow_slug)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!(
+                            "Stage 0: {} ({} findings, {} ms)",
+                            if res.pass { "PASS" } else { "FAIL" },
+                            res.findings.len(),
+                            res.duration_ms
+                        );
+                    }
+                    Ok(if res.pass { 0 } else { 3 })
+                }
+                1 => {
+                    let evals_path = candidate.join("evals").join("evals.json");
+                    let raw = fs::read_to_string(&evals_path).with_context(|| {
+                        format!("missing evals file at {}", evals_path.display())
+                    })?;
+                    let evals: EvalsSpec = serde_json::from_str(&raw)?;
+                    let res = run_stage1(&evals, &candidate, None, false);
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!(
+                            "Stage 1: {}/{} passed (pass@1={:.2})",
+                            res.passed, res.total, res.pass1_rate
+                        );
+                    }
+                    Ok(if res.pass { 0 } else { 1 })
+                }
+                other => {
+                    eprintln!("unsupported stage `{other}`: use 0 or 1 (stage 2 runs via host grader personas)");
+                    Ok(2)
+                }
+            }
+        }
+        Commands::Review {
+            run_id,
+            pack,
+            headless,
+            feedback_file,
+            json,
+        } => {
+            let appdata = resolve_os_appdata_dir()?;
+            let state = ReviewStatePayload {
+                run_id: run_id.clone(),
+                eta: static_eta_prior(&pack),
+                finalists: Vec::new(),
+                diagnostic_enabled: true,
+            };
+            if headless {
+                let saved = run_headless_review(&appdata, &state, feedback_file.as_deref())?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "mode": "headless",
+                            "run_id": run_id,
+                            "feedback_saved": saved.is_some(),
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Headless review prepared for {run_id} (feedback_saved={})",
+                        saved.is_some()
+                    );
+                }
+                return Ok(0);
+            }
+
+            let mut server = start_review_server(appdata, state).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "mode": "browser",
+                        "run_id": run_id,
+                        "url": server.review_url,
+                        "port": server.port,
+                    }))?
+                );
+            } else {
+                println!("Review Studio listening at {}", server.review_url);
+            }
+            if let Some(rx) = server.feedback_rx.take() {
+                tokio::select! {
+                    _ = rx => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            }
+            server.shutdown().await;
             Ok(0)
         }
         Commands::Export {
@@ -171,9 +394,10 @@ fn run(cli: Cli) -> Result<u8, anyhow::Error> {
     }
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli) {
+    match run(cli).await {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
             eprintln!("error: {err:#}");

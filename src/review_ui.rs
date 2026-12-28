@@ -1,0 +1,367 @@
+use std::collections::HashMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::sync::{oneshot, Mutex};
+use tokio::task::JoinHandle;
+
+use crate::schema::{FeedbackSubmission, FinalistCard};
+use crate::state::{append_event, now_ms, run_dir, EventEntry, StateError, StaticEtaPrior};
+
+const REVIEW_HTML: &str = include_str!("review_ui.html");
+
+#[derive(Debug, Error)]
+pub enum ReviewUiError {
+    #[error("csprng error: {0}")]
+    Random(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("state error: {0}")]
+    State(#[from] StateError),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewStatePayload {
+    pub run_id: String,
+    pub eta: StaticEtaPrior,
+    pub finalists: Vec<FinalistCard>,
+    pub diagnostic_enabled: bool,
+}
+
+#[derive(Clone)]
+struct SharedReviewState {
+    appdata_dir: PathBuf,
+    expected_host: String,
+    token: String,
+    payload: Arc<ReviewStatePayload>,
+    feedback_tx: Arc<Mutex<Option<oneshot::Sender<FeedbackSubmission>>>>,
+}
+
+pub struct RunningReviewServer {
+    pub addr: SocketAddr,
+    pub port: u16,
+    pub token: String,
+    pub review_url: String,
+    pub shutdown_tx: Option<oneshot::Sender<()>>,
+    pub feedback_rx: Option<oneshot::Receiver<FeedbackSubmission>>,
+    pub handle: JoinHandle<()>,
+}
+
+impl RunningReviewServer {
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.handle.await;
+    }
+}
+
+pub fn generate_session_token() -> Result<String, ReviewUiError> {
+    let mut buf = [0u8; 32];
+    getrandom::getrandom(&mut buf).map_err(|err| ReviewUiError::Random(err.to_string()))?;
+    Ok(hex::encode(buf))
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn authorize_request(
+    shared: &SharedReviewState,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) -> Result<(), StatusCode> {
+    let host_ok = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|h| h == shared.expected_host)
+        .unwrap_or(false);
+    if !host_ok {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let provided = headers
+        .get("x-wc-token")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| query.get("token").map(String::as_str));
+
+    match provided {
+        Some(tok) if constant_time_eq(tok.as_bytes(), shared.token.as_bytes()) => Ok(()),
+        _ => Err(StatusCode::FORBIDDEN),
+    }
+}
+
+fn is_valid_candidate_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn is_safe_relative_path(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel.contains(':')
+        || rel.contains('\0')
+    {
+        return false;
+    }
+    rel.split(['/', '\\'])
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn guess_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") | Some("htm") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("txt") | Some("md") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn handle_review_page(
+    State(shared): State<SharedReviewState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(code) = authorize_request(&shared, &headers, &query) {
+        return code.into_response();
+    }
+    let mut resp = Html(REVIEW_HTML).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+async fn handle_state(
+    State(shared): State<SharedReviewState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(code) = authorize_request(&shared, &headers, &query) {
+        return code.into_response();
+    }
+    let mut resp = Json((*shared.payload).clone()).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn handle_artifact(
+    State(shared): State<SharedReviewState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    AxumPath((candidate_id, rel_path)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(code) = authorize_request(&shared, &headers, &query) {
+        return code.into_response();
+    }
+    if !is_valid_candidate_id(&candidate_id) || !is_safe_relative_path(&rel_path) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    let cand_root = run_dir(&shared.appdata_dir, &shared.payload.run_id)
+        .join("candidates")
+        .join(&candidate_id);
+    let Ok(canon_root) = fs::canonicalize(&cand_root) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let joined = canon_root.join(&rel_path);
+    let Ok(canon_target) = fs::canonicalize(&joined) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !canon_target.starts_with(&canon_root) || !canon_target.is_file() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    let Ok(bytes) = fs::read(&canon_target) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let ctype = guess_content_type(&canon_target);
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn persist_feedback(
+    appdata_dir: &Path,
+    run_id: &str,
+    submission: &FeedbackSubmission,
+) -> Result<PathBuf, ReviewUiError> {
+    let dir = run_dir(appdata_dir, run_id);
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("feedback.json");
+    let tmp = dir.join(format!("feedback.{}.tmp", now_ms()));
+    fs::write(&tmp, serde_json::to_string_pretty(submission)? + "\n")?;
+    fs::rename(&tmp, &path)?;
+
+    append_event(
+        appdata_dir,
+        &EventEntry {
+            ts_ms: now_ms(),
+            run_id: run_id.to_string(),
+            iter: 0,
+            stage: "hitl_feedback".to_string(),
+            exit_code: 0,
+            duration_ms: submission.active_human_review_ms,
+            tokens_est: 0,
+            summary: format!(
+                "winner={} scope={} another_round={}",
+                submission.winner_id, submission.feedback_scope, submission.request_another_round
+            ),
+        },
+    )?;
+    Ok(path)
+}
+
+fn validate_feedback(sub: &FeedbackSubmission) -> bool {
+    !sub.winner_id.trim().is_empty()
+        && matches!(
+            sub.feedback_scope.as_str(),
+            "exemplar_tweak" | "workflow_rule"
+        )
+}
+
+async fn handle_feedback(
+    State(shared): State<SharedReviewState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(submission): Json<FeedbackSubmission>,
+) -> Response {
+    if let Err(code) = authorize_request(&shared, &headers, &query) {
+        return code.into_response();
+    }
+    if !validate_feedback(&submission) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "winner_id must be non-empty and feedback_scope must be exemplar_tweak or workflow_rule"
+            })),
+        )
+            .into_response();
+    }
+    if persist_feedback(&shared.appdata_dir, &shared.payload.run_id, &submission).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if let Some(tx) = shared.feedback_tx.lock().await.take() {
+        let _ = tx.send(submission);
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+pub async fn start_review_server(
+    appdata_dir: PathBuf,
+    state: ReviewStatePayload,
+) -> Result<RunningReviewServer, ReviewUiError> {
+    let token = generate_session_token()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let port = addr.port();
+    let expected_host = format!("127.0.0.1:{port}");
+    let review_url = format!("http://{expected_host}/__review?token={token}");
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let (feedback_tx, feedback_rx) = oneshot::channel::<FeedbackSubmission>();
+
+    let shared = SharedReviewState {
+        appdata_dir,
+        expected_host,
+        token: token.clone(),
+        payload: Arc::new(state),
+        feedback_tx: Arc::new(Mutex::new(Some(feedback_tx))),
+    };
+
+    let app = Router::new()
+        .route("/__review", get(handle_review_page))
+        .route("/__api/state", get(handle_state))
+        .route("/__artifacts/{candidate_id}/{*path}", get(handle_artifact))
+        .route("/__api/feedback", post(handle_feedback))
+        .with_state(shared);
+
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    Ok(RunningReviewServer {
+        addr,
+        port,
+        token,
+        review_url,
+        shutdown_tx: Some(shutdown_tx),
+        feedback_rx: Some(feedback_rx),
+        handle,
+    })
+}
+
+/// Headless SSH/terminal fallback persisting optional JSON feedback directly.
+pub fn run_headless_review(
+    appdata_dir: &Path,
+    state: &ReviewStatePayload,
+    feedback_file: Option<&Path>,
+) -> Result<Option<FeedbackSubmission>, ReviewUiError> {
+    let dir = run_dir(appdata_dir, &state.run_id);
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("review-state.json"),
+        serde_json::to_string_pretty(state)? + "\n",
+    )?;
+    let Some(file) = feedback_file else {
+        return Ok(None);
+    };
+    let raw = fs::read_to_string(file)?;
+    let submission: FeedbackSubmission = serde_json::from_str(&raw)?;
+    if !validate_feedback(&submission) {
+        return Err(ReviewUiError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid feedback submission",
+        )));
+    }
+    persist_feedback(appdata_dir, &state.run_id, &submission)?;
+    Ok(Some(submission))
+}
