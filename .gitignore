@@ -1,0 +1,18 @@
+# Build artifacts
+/target/
+/.workflow-creator/
+.preview-lease.json
+
+# Python bytecode
+*.pyc
+__pycache__/
+
+# OS / editor temp files
+.DS_Store
+Thumbs.db
+*.tmp
+
+# Local EGM scratch & review reports (canonical spec lives in docs/designs/)
+/*_report.md
+/concepts_brief.md
+/design_draft.md
