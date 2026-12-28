@@ -396,7 +396,11 @@
           frame.className = "preview-frame";
           frame.setAttribute("sandbox", "allow-scripts");
           frame.setAttribute("title", `Preview ${item.candidate_id}`);
-          const safeArt = firstArtifact.replace(/^\/+/, "");
+          const safeArt = firstArtifact
+            .replace(/^\/+/, "")
+            .split("/")
+            .map(encodeURIComponent)
+            .join("/");
           frame.src = `/__artifacts/${encodeURIComponent(item.candidate_id)}/${safeArt}?token=${encodeURIComponent(token)}`;
           card.appendChild(frame);
         } else {

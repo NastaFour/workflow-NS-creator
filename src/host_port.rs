@@ -743,19 +743,31 @@ pub fn compile_step(
         return Err(HostPortError::CircuitBreaker(status_after_breaker));
     }
 
+    let mut prompt_shield_warnings: Vec<String> = Vec::new();
     if prev_phase == NextAction::ResearchScan {
-        if let Some(targets) = resume.get("scan_targets").and_then(Value::as_array) {
-            for target_val in targets {
-                if let Some(target_str) = target_val.as_str() {
-                    if let PromptShieldVerdict::Quarantined { coordinates, .. } =
-                        run_prompt_shield_scan(Path::new(target_str))
-                    {
-                        state.status = RunStatus::SecurityBlocked;
-                        state.updated_at_ms = now_ms();
-                        save_run_state(appdata_dir, &state)?;
-                        return Err(HostPortError::Quarantined { coordinates });
+        match resume.get("scan_targets").and_then(Value::as_array) {
+            Some(targets) if !targets.is_empty() => {
+                for target_val in targets {
+                    if let Some(target_str) = target_val.as_str() {
+                        match run_prompt_shield_scan(Path::new(target_str)) {
+                            PromptShieldVerdict::Clean => {}
+                            PromptShieldVerdict::Quarantined { coordinates, .. } => {
+                                state.status = RunStatus::SecurityBlocked;
+                                state.updated_at_ms = now_ms();
+                                save_run_state(appdata_dir, &state)?;
+                                return Err(HostPortError::Quarantined { coordinates });
+                            }
+                            PromptShieldVerdict::Unavailable { warning } => {
+                                prompt_shield_warnings.push(warning);
+                            }
+                        }
                     }
                 }
+            }
+            _ => {
+                prompt_shield_warnings.push(
+                    "ResearchScan resumed without scan_targets; confirm explicit user opt-in before ingesting untrusted external content.".to_string(),
+                );
             }
         }
     }
@@ -836,6 +848,7 @@ pub fn compile_step(
         payload: json!({
             "workflow_slug": spec.workflow_slug,
             "visual": spec.visual,
+            "prompt_shield_warnings": prompt_shield_warnings,
             "previous_payload": resume
         }),
     })

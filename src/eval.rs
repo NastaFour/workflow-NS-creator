@@ -138,11 +138,46 @@ fn pattern_present_in_text(text: &str, pattern: &str) -> bool {
     text.contains(pattern)
 }
 
+fn resolve_confined_target(workdir: &Path, target: &str) -> Result<std::path::PathBuf, String> {
+    if target.is_empty()
+        || target.starts_with('/')
+        || target.starts_with('\\')
+        || target.contains(':')
+        || target.contains('\0')
+        || target.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err(format!("unsafe target path: {target}"));
+    }
+    let joined = workdir.join(target);
+    if joined.exists() {
+        let canon_root =
+            fs::canonicalize(workdir).map_err(|e| format!("cannot canonicalize workdir: {e}"))?;
+        let canon_target =
+            fs::canonicalize(&joined).map_err(|e| format!("cannot canonicalize target: {e}"))?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(format!("target escapes workdir: {target}"));
+        }
+        return Ok(canon_target);
+    }
+    Ok(joined)
+}
+
 fn evaluate_case(case: &EvalCase, workdir: &Path) -> Stage1CaseResult {
     match case.kind.as_str() {
         "file_exists" => {
             let target = case.target.as_deref().unwrap_or("");
-            let pass = !target.is_empty() && workdir.join(target).exists();
+            let path = match resolve_confined_target(workdir, target) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return Stage1CaseResult {
+                        id: case.id.clone(),
+                        kind: case.kind.clone(),
+                        pass: false,
+                        detail: msg,
+                    };
+                }
+            };
+            let pass = path.exists();
             Stage1CaseResult {
                 id: case.id.clone(),
                 kind: case.kind.clone(),
@@ -156,7 +191,17 @@ fn evaluate_case(case: &EvalCase, workdir: &Path) -> Stage1CaseResult {
         }
         "json_key_equals" => {
             let target = case.target.as_deref().unwrap_or("");
-            let path = workdir.join(target);
+            let path = match resolve_confined_target(workdir, target) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return Stage1CaseResult {
+                        id: case.id.clone(),
+                        kind: case.kind.clone(),
+                        pass: false,
+                        detail: msg,
+                    };
+                }
+            };
             let Ok(raw) = fs::read_to_string(&path) else {
                 return Stage1CaseResult {
                     id: case.id.clone(),
@@ -183,13 +228,23 @@ fn evaluate_case(case: &EvalCase, workdir: &Path) -> Stage1CaseResult {
                 detail: if pass {
                     "matched".to_string()
                 } else {
-                    format!("expected {:?} at {dot}, got {actual:?}", case.expected)
+                    format!("value mismatch at {dot}")
                 },
             }
         }
         "regex_absent" => {
             let target = case.target.as_deref().unwrap_or("");
-            let path = workdir.join(target);
+            let path = match resolve_confined_target(workdir, target) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return Stage1CaseResult {
+                        id: case.id.clone(),
+                        kind: case.kind.clone(),
+                        pass: false,
+                        detail: msg,
+                    };
+                }
+            };
             let Ok(raw) = fs::read_to_string(&path) else {
                 return Stage1CaseResult {
                     id: case.id.clone(),
