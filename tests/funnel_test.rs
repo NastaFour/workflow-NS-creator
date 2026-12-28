@@ -1,0 +1,333 @@
+use std::fs;
+
+use serde_json::json;
+use workflow_creator::eval::{
+    rank_stage2_finalists, resolve_ab_tiebreak, run_pass3, run_stage0, run_stage1, AbPairwiseVote,
+    NetProductivityMetric,
+};
+use workflow_creator::host_port::{
+    build_cli_worker_command, compile_step, HostPortError, NanoAssetKind, NanoBananaClient,
+    NextAction,
+};
+use workflow_creator::schema::{
+    EvalCase, EvalsSpec, EvaluationReport, FloorThresholds, WorkflowSpec,
+};
+use workflow_creator::state::{load_run_state, now_ms, RunState, RunStatus};
+
+#[test]
+fn stage0_short_circuits_unsafe_candidate() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let cand = temp.path().join("bad-cand");
+    fs::create_dir_all(cand.join("skills/demo-flow"))?;
+    fs::write(
+        cand.join("plugin.json"),
+        serde_json::to_string(&json!({ "name": "demo-flow", "description": "Bad candidate" }))?,
+    )?;
+    fs::write(
+        cand.join("skills/demo-flow/SKILL.md"),
+        "---\nname: demo-flow\ndescription: \"Bad\"\nallowed-tools: Bash\n---\n",
+    )?;
+    let res = run_stage0(&cand, "demo-flow")?;
+    assert!(!res.pass);
+    assert!(res
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "SKILL-FRONTMATTER"));
+    Ok(())
+}
+
+#[test]
+fn stage1_detects_error_fingerprint_stall() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let evals = EvalsSpec {
+        schema_version: "1.0".to_string(),
+        cases: vec![
+            EvalCase {
+                id: "must_exist".to_string(),
+                kind: "file_exists".to_string(),
+                target: Some("index.html".to_string()),
+                pattern: None,
+                expected: None,
+                cmd: None,
+                timeout_secs: 5,
+            },
+            EvalCase {
+                id: "no_todo".to_string(),
+                kind: "regex_absent".to_string(),
+                target: Some("notes.txt".to_string()),
+                pattern: Some("^TODO".to_string()),
+                expected: None,
+                cmd: None,
+                timeout_secs: 5,
+            },
+        ],
+    };
+    fs::write(temp.path().join("notes.txt"), "TODO: fix overflow\n")?;
+
+    let first = run_stage1(&evals, temp.path(), None, true);
+    assert!(!first.pass);
+    assert!(!first.stalled);
+    assert_eq!(first.passed, 0);
+    let fp = first
+        .error_fingerprint
+        .clone()
+        .ok_or("expected fingerprint")?;
+
+    let second = run_stage1(&evals, temp.path(), Some(&fp), false);
+    assert!(second.stalled);
+
+    let changed = run_stage1(&evals, temp.path(), Some(&fp), true);
+    assert!(!changed.stalled);
+    Ok(())
+}
+
+#[test]
+fn stage2_rejects_reward_hacking_labels_finalists_and_excludes_net_productivity() {
+    let floors = FloorThresholds::default();
+    let _post_hitl_only = NetProductivityMetric {
+        round: 1,
+        active_human_review_ms: 99_999,
+        hitl_rework_turns: 4,
+    };
+
+    let reports = vec![
+        // High aesthetic but fails stage0 -> must be rejected.
+        EvaluationReport {
+            candidate_id: "pretty-unsafe".to_string(),
+            stage0_pass: false,
+            stage1_pass1: 1.0,
+            reliability_pass3: None,
+            functional: 1.0,
+            aesthetic: 1.0,
+            alignment: 1.0,
+            tokens_est: 1000,
+        },
+        // High aesthetic but fails effectiveness_pass1 floor -> must be rejected.
+        EvaluationReport {
+            candidate_id: "pretty-broken".to_string(),
+            stage0_pass: true,
+            stage1_pass1: 0.5,
+            reliability_pass3: None,
+            functional: 0.5,
+            aesthetic: 1.0,
+            alignment: 0.95,
+            tokens_est: 1000,
+        },
+        EvaluationReport {
+            candidate_id: "balanced-win".to_string(),
+            stage0_pass: true,
+            stage1_pass1: 1.0,
+            reliability_pass3: None,
+            functional: 0.95,
+            aesthetic: 0.92,
+            alignment: 0.96,
+            tokens_est: 14_000,
+        },
+        EvaluationReport {
+            candidate_id: "craft-win".to_string(),
+            stage0_pass: true,
+            stage1_pass1: 0.95,
+            reliability_pass3: None,
+            functional: 0.85,
+            aesthetic: 0.99,
+            alignment: 0.90,
+            tokens_est: 20_000,
+        },
+        EvaluationReport {
+            candidate_id: "lean-win".to_string(),
+            stage0_pass: true,
+            stage1_pass1: 0.92,
+            reliability_pass3: None,
+            functional: 0.86,
+            aesthetic: 0.82,
+            alignment: 0.88,
+            tokens_est: 4_000,
+        },
+        EvaluationReport {
+            candidate_id: "extra-fourth".to_string(),
+            stage0_pass: true,
+            stage1_pass1: 0.91,
+            reliability_pass3: None,
+            functional: 0.81,
+            aesthetic: 0.80,
+            alignment: 0.86,
+            tokens_est: 18_000,
+        },
+    ];
+
+    let finalists = rank_stage2_finalists(&reports, &floors, 5);
+    assert_eq!(finalists.len(), 3);
+    assert_eq!(finalists[0].label, "Balanced");
+    assert_eq!(finalists[0].candidate_id, "balanced-win");
+    assert_eq!(finalists[1].label, "Highest Craft");
+    assert_eq!(finalists[1].candidate_id, "craft-win");
+    assert_eq!(finalists[2].label, "Fastest/Leanest");
+    assert_eq!(finalists[2].candidate_id, "lean-win");
+}
+
+#[test]
+fn ab_tiebreak_and_pass3_are_deterministic() {
+    let a = EvaluationReport {
+        candidate_id: "cand-a".to_string(),
+        stage0_pass: true,
+        stage1_pass1: 1.0,
+        reliability_pass3: None,
+        functional: 0.9,
+        aesthetic: 0.8,
+        alignment: 0.9,
+        tokens_est: 10_000,
+    };
+    let b = EvaluationReport {
+        candidate_id: "cand-b".to_string(),
+        stage0_pass: true,
+        stage1_pass1: 1.0,
+        reliability_pass3: None,
+        functional: 0.85,
+        aesthetic: 0.95,
+        alignment: 0.95,
+        tokens_est: 8_000,
+    };
+
+    let unanimous = AbPairwiseVote {
+        winner_ab: "cand-b".to_string(),
+        winner_ba: "cand-b".to_string(),
+    };
+    assert_eq!(resolve_ab_tiebreak(&a, &b, &unanimous), "cand-b");
+
+    let split = AbPairwiseVote {
+        winner_ab: "cand-a".to_string(),
+        winner_ba: "cand-b".to_string(),
+    };
+    assert_eq!(resolve_ab_tiebreak(&a, &b, &split), "cand-a");
+
+    let mut calls = 0usize;
+    let rate = run_pass3(
+        || {
+            calls += 1;
+            // Group 1 passes all 3, group 2 fails on attempt 6 (2nd trial of group 2).
+            calls != 5
+        },
+        2,
+    );
+    assert!((rate - 0.5).abs() < f64::EPSILON);
+}
+
+#[test]
+fn compile_step_roundtrip_and_circuit_breaker() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let spec = WorkflowSpec::sample("demo-compile", "web-localhost", "./out");
+
+    let s1 = compile_step(temp.path(), &spec, "run-1", None)?;
+    assert_eq!(s1.status, "yield");
+    assert_eq!(s1.next_action, Some(NextAction::ResearchScan));
+
+    let s2 = compile_step(
+        temp.path(),
+        &spec,
+        "run-1",
+        Some(json!({ "tokens_est": 500 })),
+    )?;
+    assert_eq!(s2.next_action, Some(NextAction::GenerateImage));
+
+    let s3 = compile_step(temp.path(), &spec, "run-1", Some(json!({})))?;
+    assert_eq!(s3.next_action, Some(NextAction::SynthesizeCandidates));
+
+    let s4 = compile_step(temp.path(), &spec, "run-1", Some(json!({})))?;
+    assert_eq!(s4.next_action, Some(NextAction::SpawnGrader));
+
+    let s5 = compile_step(temp.path(), &spec, "run-1", Some(json!({})))?;
+    assert_eq!(s5.next_action, Some(NextAction::OpenReview));
+
+    let s6 = compile_step(
+        temp.path(),
+        &spec,
+        "run-1",
+        Some(json!({ "request_another_round": false })),
+    )?;
+    assert_eq!(s6.status, "done");
+    assert_eq!(s6.next_action, Some(NextAction::ReadyToExport));
+
+    let st = load_run_state(temp.path(), "run-1")?;
+    assert_eq!(st.status, RunStatus::ReadyToExport);
+    assert_eq!(st.budget_tokens_used, 500);
+
+    // Budget breaker triggers exit 4 error variant.
+    let mut tight = spec;
+    tight.breakers.max_budget_tokens = 100;
+    let _ = compile_step(temp.path(), &tight, "run-budget", None)?;
+    let err = compile_step(
+        temp.path(),
+        &tight,
+        "run-budget",
+        Some(json!({ "tokens_est": 200 })),
+    );
+    assert!(matches!(
+        err,
+        Err(HostPortError::CircuitBreaker(RunStatus::FailedBudget))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn nano_banana_offline_svg_fallback_and_cache_hit() -> Result<(), Box<dyn std::error::Error>>
+{
+    let temp = tempfile::tempdir()?;
+    let spec = WorkflowSpec::sample("demo-visual", "web-localhost", "./out");
+    let client = NanoBananaClient::from_env(false);
+    let mut state = RunState {
+        run_id: "nb-run".to_string(),
+        workflow_slug: spec.workflow_slug.clone(),
+        status: RunStatus::Running,
+        current_iter: 1,
+        budget_tokens_used: 0,
+        nano_research_calls: 0,
+        nano_asset_calls: 0,
+        consecutive_stagnant_rounds: 0,
+        updated_at_ms: now_ms(),
+    };
+
+    let first = client
+        .generate_or_cache(
+            temp.path(),
+            &spec,
+            &mut state,
+            NanoAssetKind::ResearchStoryboard,
+            "Angel sword slash <bright>",
+        )
+        .await?;
+    assert!(!first.cache_hit);
+    assert_eq!(first.mode, "offline_svg_fallback");
+    assert_eq!(state.nano_research_calls, 1);
+    let svg = fs::read_to_string(&first.path)?;
+    assert!(svg.contains("&lt;bright&gt;"));
+
+    let second = client
+        .generate_or_cache(
+            temp.path(),
+            &spec,
+            &mut state,
+            NanoAssetKind::ResearchStoryboard,
+            "Angel sword slash <bright>",
+        )
+        .await?;
+    assert!(second.cache_hit);
+    assert_eq!(state.nano_research_calls, 1);
+
+    let mut non_visual = spec;
+    non_visual.visual = false;
+    let err = client
+        .generate_or_cache(
+            temp.path(),
+            &non_visual,
+            &mut state,
+            NanoAssetKind::WebAsset,
+            "hero",
+        )
+        .await;
+    assert!(matches!(err, Err(HostPortError::NonVisualDomain)));
+
+    assert!(build_cli_worker_command("claude", "grade").is_some());
+    assert!(build_cli_worker_command("codex", "grade").is_some());
+    assert!(build_cli_worker_command("unknown", "grade").is_none());
+    Ok(())
+}
