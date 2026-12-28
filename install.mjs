@@ -153,26 +153,33 @@ function saveReceipt(receiptPath, receipt) {
   writeFileSync(receiptPath, JSON.stringify(receipt, null, 2) + "\n", "utf8");
 }
 
-function removeExistingIfLink(destPath) {
+function receiptFilePath(receiptRoot, slug) {
+  return join(receiptRoot, `.install-receipt.${slug}.json`);
+}
+
+function lstatOrNull(p) {
   try {
-    const st = lstatSync(destPath);
-    if (st.isSymbolicLink()) {
-      rmSync(destPath, { recursive: true, force: true });
-    }
+    return lstatSync(p);
   } catch {
-    // Does not exist.
+    return null;
   }
 }
 
-function linkOrCopyDir(srcDir, destDir, useSymlink, dryRun, ownedEntries) {
+function linkOrCopyDir(srcDir, destDir, useSymlink, dryRun, ownedEntries, ownedPaths = new Set()) {
   if (useSymlink) {
     if (dryRun) {
       return { strategy: "dry-run-symlink", files: 0 };
     }
     mkdirSync(dirname(destDir), { recursive: true });
-    removeExistingIfLink(destDir);
-    if (existsSync(destDir)) {
-      rmSync(destDir, { recursive: true, force: true });
+    const existing = lstatOrNull(destDir);
+    if (existing) {
+      if (existing.isSymbolicLink()) {
+        rmSync(destDir, { recursive: true, force: true });
+      } else if (ownedPaths.has(destDir)) {
+        rmSync(destDir, { recursive: true, force: true });
+      } else {
+        throw new Error(`Refusing to overwrite unowned directory: ${destDir}`);
+      }
     }
     try {
       symlinkSync(srcDir, destDir, isWindows ? "junction" : "dir");
@@ -196,9 +203,9 @@ function linkOrCopyDir(srcDir, destDir, useSymlink, dryRun, ownedEntries) {
   return { strategy: useSymlink ? "copy-fallback" : "copy", files: files.length };
 }
 
-function copyBundleEntries(bundleRoot, destDir, useSymlink, dryRun, ownedEntries) {
+function copyBundleEntries(bundleRoot, destDir, useSymlink, dryRun, ownedEntries, ownedPaths = new Set()) {
   if (useSymlink) {
-    return linkOrCopyDir(bundleRoot, destDir, true, dryRun, ownedEntries);
+    return linkOrCopyDir(bundleRoot, destDir, true, dryRun, ownedEntries, ownedPaths);
   }
   const allow = ["plugin.json", "rules", "AGENTS.md", "install.mjs", "assets", "skills", "evals", "memory", ".claude-plugin", ".codex-plugin"];
   let count = 0;
@@ -207,7 +214,7 @@ function copyBundleEntries(bundleRoot, destDir, useSymlink, dryRun, ownedEntries
     if (!existsSync(src)) continue;
     const st = lstatSync(src);
     if (st.isDirectory()) {
-      const res = linkOrCopyDir(src, join(destDir, name), false, dryRun, ownedEntries);
+      const res = linkOrCopyDir(src, join(destDir, name), false, dryRun, ownedEntries, ownedPaths);
       count += res.files;
     } else if (st.isFile()) {
       count += 1;
@@ -232,13 +239,15 @@ export function installBundle(options = {}) {
 
   const { slug, skillSrc } = discoverBundle(bundleRoot);
   const receiptRoot = target ?? join(home, ".workflow-creator");
-  const receiptPath = join(receiptRoot, RECEIPT_FILENAME);
+  const receiptPath = receiptFilePath(receiptRoot, slug);
+  const existingReceipt = loadReceipt(receiptPath);
+  const ownedPaths = new Set(existingReceipt.entries.map((e) => e.path));
   const ownedEntries = [];
   const results = [];
 
   if (target && !toolFilter) {
     const dest = join(target, slug);
-    const res = copyBundleEntries(bundleRoot, dest, useSymlink, dryRun, ownedEntries);
+    const res = copyBundleEntries(bundleRoot, dest, useSymlink, dryRun, ownedEntries, ownedPaths);
     results.push({ tool: "target", dest, ...res });
   } else {
     const selected = AGENT_TARGETS.filter((t) =>
@@ -252,17 +261,16 @@ export function installBundle(options = {}) {
       seen.add(dest);
       const res =
         agent.mode === "plugin"
-          ? copyBundleEntries(bundleRoot, dest, useSymlink, dryRun, ownedEntries)
+          ? copyBundleEntries(bundleRoot, dest, useSymlink, dryRun, ownedEntries, ownedPaths)
           : existsSync(skillSrc)
-            ? linkOrCopyDir(skillSrc, dest, useSymlink, dryRun, ownedEntries)
-            : copyBundleEntries(bundleRoot, dest, useSymlink, dryRun, ownedEntries);
+            ? linkOrCopyDir(skillSrc, dest, useSymlink, dryRun, ownedEntries, ownedPaths)
+            : copyBundleEntries(bundleRoot, dest, useSymlink, dryRun, ownedEntries, ownedPaths);
       results.push({ tool: agent.id, dest, ...res });
     }
   }
 
   if (!dryRun && ownedEntries.length > 0) {
-    const receipt = loadReceipt(receiptPath);
-    const existingByPath = new Map(receipt.entries.map((e) => [e.path, e]));
+    const existingByPath = new Map(existingReceipt.entries.map((e) => [e.path, e]));
     for (const entry of ownedEntries) {
       existingByPath.set(entry.path, entry);
     }
@@ -277,52 +285,81 @@ export function installBundle(options = {}) {
   return { slug, receiptPath, dryRun, results };
 }
 
+function resolveUninstallReceiptPaths(receiptRoot, options) {
+  if (options.slug) {
+    return [receiptFilePath(receiptRoot, options.slug)];
+  }
+  if (options.bundleRoot) {
+    try {
+      const { slug } = discoverBundle(resolve(options.bundleRoot));
+      const perSlug = receiptFilePath(receiptRoot, slug);
+      if (existsSync(perSlug)) return [perSlug];
+    } catch {
+      // Fall back to scanning receipts in receiptRoot.
+    }
+  }
+  const matches = [];
+  if (existsSync(receiptRoot)) {
+    for (const name of readdirSync(receiptRoot)) {
+      if (name.startsWith(".install-receipt.") && name.endsWith(".json")) {
+        matches.push(join(receiptRoot, name));
+      }
+    }
+  }
+  if (matches.length > 0) return matches.sort();
+  const legacy = join(receiptRoot, RECEIPT_FILENAME);
+  return existsSync(legacy) ? [legacy] : [];
+}
+
 export function uninstallBundle(options = {}) {
   const target = options.target ? resolve(options.target) : null;
   const home = options.home ?? homedir();
   const receiptRoot = target ?? join(home, ".workflow-creator");
-  const receiptPath = join(receiptRoot, RECEIPT_FILENAME);
   const dryRun = Boolean(options.dryRun);
+  const receiptPaths = resolveUninstallReceiptPaths(receiptRoot, options).filter((p) => existsSync(p));
 
-  if (!existsSync(receiptPath)) {
+  if (receiptPaths.length === 0) {
     return { removed: [], retained: [], missingReceipt: true };
   }
-  const receipt = loadReceipt(receiptPath);
   const removed = [];
   const retained = [];
-  const remaining = [];
 
-  for (const entry of receipt.entries) {
-    if (!existsSync(entry.path)) {
-      removed.push({ path: entry.path, reason: "already-absent" });
-      continue;
-    }
-    const st = lstatSync(entry.path);
-    if (entry.kind === "link" && st.isSymbolicLink()) {
-      if (!dryRun) rmSync(entry.path, { recursive: true, force: true });
-      removed.push({ path: entry.path, reason: "link-removed" });
-      continue;
-    }
-    if (entry.kind === "file" && st.isFile()) {
-      const currentHash = sha256File(entry.path);
-      if (currentHash === entry.sha256) {
-        if (!dryRun) rmSync(entry.path, { force: true });
-        removed.push({ path: entry.path, reason: "owned-match" });
-      } else {
-        retained.push({ path: entry.path, reason: "user-modified" });
-        remaining.push(entry);
+  for (const receiptPath of receiptPaths) {
+    const receipt = loadReceipt(receiptPath);
+    const remaining = [];
+
+    for (const entry of receipt.entries) {
+      const st = lstatOrNull(entry.path);
+      if (!st) {
+        removed.push({ path: entry.path, reason: "already-absent" });
+        continue;
       }
-      continue;
+      if (entry.kind === "link" && st.isSymbolicLink()) {
+        if (!dryRun) rmSync(entry.path, { recursive: true, force: true });
+        removed.push({ path: entry.path, reason: "link-removed" });
+        continue;
+      }
+      if (entry.kind === "file" && st.isFile()) {
+        const currentHash = sha256File(entry.path);
+        if (currentHash === entry.sha256) {
+          if (!dryRun) rmSync(entry.path, { force: true });
+          removed.push({ path: entry.path, reason: "owned-match" });
+        } else {
+          retained.push({ path: entry.path, reason: "user-modified" });
+          remaining.push(entry);
+        }
+        continue;
+      }
+      retained.push({ path: entry.path, reason: "kind-mismatch" });
+      remaining.push(entry);
     }
-    retained.push({ path: entry.path, reason: "kind-mismatch" });
-    remaining.push(entry);
-  }
 
-  if (!dryRun) {
-    if (remaining.length === 0) {
-      rmSync(receiptPath, { force: true });
-    } else {
-      saveReceipt(receiptPath, { ...receipt, entries: remaining });
+    if (!dryRun) {
+      if (remaining.length === 0) {
+        rmSync(receiptPath, { force: true });
+      } else {
+        saveReceipt(receiptPath, { ...receipt, entries: remaining });
+      }
     }
   }
   return { removed, retained, missingReceipt: false };
@@ -333,6 +370,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--target") opts.target = argv[++i];
+    else if (a === "--slug") opts.slug = argv[++i];
     else if (a === "--tool") opts.tools.push(argv[++i]);
     else if (a === "--dry-run") opts.dryRun = true;
     else if (a === "--symlink") opts.symlink = true;

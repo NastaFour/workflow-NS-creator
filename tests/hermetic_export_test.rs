@@ -161,6 +161,11 @@ fn static_scanner_blocks_secrets_paths_inward_refs_unrestricted_bash_and_pyc(
         root.join("sk_after_hyphen.txt"),
         format!("task-runner risk-free disk-space {fake_sk}\n"),
     )?;
+    fs::write(
+        root.join("other_drive.txt"),
+        format!("{}:/{}\n", "D", "Users/bob/key.txt"),
+    )?;
+    fs::write(root.join("unix_home.txt"), "path=/home/alice/project\n")?;
     fs::write(root.join("orphan.pyc"), b"pyc")?;
 
     let findings = scan_bundle_static(root, "bad-flow")?;
@@ -174,6 +179,18 @@ fn static_scanner_blocks_secrets_paths_inward_refs_unrestricted_bash_and_pyc(
         "expected SECRET-LITERAL in sk_after_hyphen.txt, got {findings:?}"
     );
     assert!(ids.contains(&"HOST-ABSOLUTE-PATH"), "got {ids:?}");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.rule_id == "HOST-ABSOLUTE-PATH" && f.rel_path == "other_drive.txt"),
+        "expected HOST-ABSOLUTE-PATH in other_drive.txt, got {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.rule_id == "HOST-ABSOLUTE-PATH" && f.rel_path == "unix_home.txt"),
+        "expected HOST-ABSOLUTE-PATH in unix_home.txt, got {findings:?}"
+    );
     assert!(ids.contains(&"INWARD-CREATOR-REF"), "got {ids:?}");
     assert!(ids.contains(&"SC8-ORPHAN-BYTECODE"), "got {ids:?}");
     Ok(())

@@ -245,3 +245,25 @@ test("save mirrors to engram CLI while keeping get, inspect, anti-anchors, and f
     rmSync(ctx.root, { recursive: true, force: true });
   }
 });
+
+test("inspect resolves target root config.default.json when --root is passed without --config", () => {
+  const ctx = setupBundle();
+  try {
+    const cfgPath = join(ctx.skillDir, "config.default.json");
+    const customCfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+    customCfg.variance_level = 0.88;
+    writeFileSync(cfgPath, JSON.stringify(customCfg));
+
+    const res = spawnSync(
+      process.execPath,
+      [MEMORY_SCRIPT, "inspect", "--root", ctx.root],
+      { env: ctx.env, encoding: "utf8" },
+    );
+    assert.equal(res.status, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.variance_level, 0.88);
+    assert.equal(parsed.slug, "vfx-demo");
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});

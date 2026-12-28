@@ -64,6 +64,13 @@ fn rejects_disallowed_plugin_json_keys_and_invalid_fields() {
         "logo": "C:/temp/logo.svg"
     });
     assert!(validate_antigravity_plugin_json(&abs_logo).is_err());
+
+    let traversal_logo = json!({
+        "name": "demo-flow",
+        "description": "Demo",
+        "logo": "../outside.png"
+    });
+    assert!(validate_antigravity_plugin_json(&traversal_logo).is_err());
 }
 
 #[test]
@@ -77,6 +84,10 @@ fn skill_frontmatter_rejects_unrestricted_bash_and_mismatch() {
     let bad_bash_star =
         "---\nname: demo-flow\ndescription: \"Demo\"\nallowed-tools: Read Bash(*)\n---\n";
     assert!(validate_skill_frontmatter(bad_bash_star, "demo-flow").is_err());
+
+    let bad_bash_comma =
+        "---\nname: demo-flow\ndescription: \"Demo\"\nallowed-tools: Read, Bash, Write\n---\n";
+    assert!(validate_skill_frontmatter(bad_bash_comma, "demo-flow").is_err());
 
     let bad_name = "---\nname: other-flow\ndescription: \"Demo\"\n---\n";
     assert!(validate_skill_frontmatter(bad_name, "demo-flow").is_err());

@@ -144,13 +144,32 @@ fn has_secret_token(text: &str) -> bool {
 }
 
 fn has_host_absolute_path(text: &str) -> bool {
-    let patterns = [
-        format!("{}:\\{}", "C", "Users"),
-        format!("{}:/{}", "C", "Users"),
-        format!("{}:\\{}", "c", "Users"),
-        format!("{}:/{}", "c", "Users"),
-    ];
-    patterns.iter().any(|p| text.contains(p))
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        // Windows drive user paths: <letter>:\Users or <letter>:/Users (case-insensitive on Users)
+        if i + 8 <= bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+            && bytes[i + 3..i + 8].eq_ignore_ascii_case(b"Users")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            return true;
+        }
+        // Unix home paths: /Users/ or /home/ at token boundary
+        let is_unix_boundary = i == 0
+            || matches!(
+                bytes[i - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b'`' | b'=' | b'('
+            );
+        if is_unix_boundary && bytes[i] == b'/' {
+            let rest = &bytes[i..];
+            if rest.starts_with(b"/Users/") || rest.starts_with(b"/home/") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn has_inward_creator_ref(rel_path: &str, text: &str) -> bool {

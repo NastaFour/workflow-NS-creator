@@ -109,12 +109,6 @@ function findBundlePaths(explicitRoot, explicitConfig) {
   const inferredRoot = resolve(inferredSkillDir, "..", "..");
   const root = explicitRoot ? resolve(explicitRoot) : inferredRoot;
 
-  let configPath = explicitConfig ? resolve(explicitConfig) : join(inferredSkillDir, "config.default.json");
-  if (!existsSync(configPath)) {
-    const alt = join(root, "config.default.json");
-    if (existsSync(alt)) configPath = alt;
-  }
-
   let slug = "workflow";
   const pluginJson = join(root, "plugin.json");
   if (existsSync(pluginJson)) {
@@ -124,6 +118,19 @@ function findBundlePaths(explicitRoot, explicitConfig) {
     } catch {
       // Keep default slug.
     }
+  }
+
+  let configPath;
+  if (explicitConfig) {
+    configPath = resolve(explicitConfig);
+  } else if (explicitRoot) {
+    const slugCfg = join(root, "skills", slug, "config.default.json");
+    const rootCfg = join(root, "config.default.json");
+    configPath = existsSync(slugCfg) ? slugCfg : existsSync(rootCfg) ? rootCfg : slugCfg;
+  } else {
+    const skillCfg = join(inferredSkillDir, "config.default.json");
+    const alt = join(root, "config.default.json");
+    configPath = existsSync(skillCfg) ? skillCfg : existsSync(alt) ? alt : skillCfg;
   }
 
   const workflowFile = join(root, "memory", "observations.jsonl");
@@ -246,7 +253,11 @@ function cmdSearch(paths, config, args) {
   const maxTokens = config.memory_recall_max_tokens ?? DEFAULT_MAX_TOKENS;
 
   if (!antiAnchors && hasEngramCli(Boolean(args.flags["local-only"]))) {
-    const res = spawnSync("engram", ["search", query, "--project", paths.slug], {
+    const engramArgs =
+      scope === "personal"
+        ? ["search", query, "--scope", "personal"]
+        : ["search", query, "--project", paths.slug];
+    const res = spawnSync("engram", engramArgs, {
       encoding: "utf8",
       timeout: 5000,
       windowsHide: true,

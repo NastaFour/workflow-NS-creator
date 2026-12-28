@@ -478,6 +478,7 @@ pub fn validate_antigravity_plugin_json(value: &Value) -> Result<(), SchemaError
             || logo_str.starts_with('/')
             || logo_str.starts_with('\\')
             || (logo_str.len() >= 2 && logo_str.as_bytes()[1] == b':')
+            || logo_str.split(['/', '\\']).any(|seg| seg == "..")
         {
             return Err(SchemaError::InvalidPluginJson(format!(
                 "`logo` must be a relative path inside the plugin: `{logo_str}`"
@@ -571,7 +572,10 @@ pub fn validate_skill_frontmatter(content: &str, expected_slug: &str) -> Result<
     }
 
     if let Some(tools) = allowed_tools {
-        for tok in tools.split_whitespace() {
+        for tok in tools
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+        {
             if tok == "Bash" || tok == "Bash(*)" {
                 return Err(SchemaError::InvalidSkillFrontmatter(format!(
                     "unrestricted shell permission `{tok}` is forbidden in `allowed-tools`"
