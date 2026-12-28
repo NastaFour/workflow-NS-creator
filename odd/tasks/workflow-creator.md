@@ -1,0 +1,35 @@
+# Workflow Creator — ODD Feature Logbook
+
+*   **Design Spec:** [docs/designs/workflow-creator.md](../../docs/designs/workflow-creator.md)
+*   **Branch:** `feat/workflow-creator-phase0`
+*   **Architecture:** Lean single-crate Rust CLI (`workflow-creator`) + zero-dependency `Node v20.12+ / v22 LTS` standalone exports + default [NastaFour/prompt-shield](https://github.com/NastaFour/prompt-shield) Research gate.
+
+## Specs
+
+*   **S1 (Core Purpose & Multi-Host):** "crear cualquier tipo de workflow para cualquier tipo de necesidad, no importa de qué sea... lo unico que no seria algo unico de antigravity la idea es usarlo en cualquier lado."
+*   **S2 (Independent Export):** "ese workflow no se va a guardar en la misma carpeta de donde está desarrollado el proyecto, sino que se va a crear independientemente para que funcione independientemente del Workflow Creator."
+*   **S3 (Self-Learning Memory & Creative Variance):** "que siga aprendiendo y guardando una memoria por su cuenta sin tener el Workflow Creator instalado... No debe ser el techo ni la capacidad de inteligencia máxima. También tiene que tener la capacidad de inventar o variable. Y que el workflow tenga una memoria personal del usuario que vaya guardando todo lo que hizo con un engram."
+*   **S4 (Default Research Security):** "a la hora de investigar este workflow utilice por defecto mi propio skill que le puse prompt_shield. [NastaFour/prompt-shield](https://github.com/NastaFour/prompt-shield)."
+*   **S5 (Lean Rust Architecture):** "Sí, el motor sí puede estar en Rust... Utilicemos la liviana entonces." (Single Rust crate, plain JSON/JSONL state, static ETA priors, no stdio MCP wrapper, post-approval append-only JSONL / direct `engram` CLI.)
+*   **S6 (Live Previews, ETA & Visual References):** "tiempo de tolerancia máximo... simplemente se le diga un estimado al usuario... ver los resultados, por ejemplo... dentro del estudio o un video... localhost... es muy importante que también esté implementado el uso de Nanobana... para generar la referencia más que todo y generar los recursos de las páginas web."
+
+## Tasks
+
+| ID | Linked Specs | Phase / Description | Route | Risk | Commit | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| T1 | S1, S4, S5 | Phase 0: Git isolation, `.gitignore`, `rules/AGENTS.md`, multi-host manifests (`plugin.json`, `.claude-plugin`, `.codex-plugin`), `assets/logo.svg`, `skills/workflow-creator/SKILL.md`, and ODD logbook | inline | none | pending | in_progress |
+| T2 | S1, S2, S3, S4 | Phase 0: Zero-dependency Node templates (`templates/memory.mjs`, `templates/verify-floors.mjs`), shared `skill-sync`-derived `install.mjs`, and `tests/node/*.test.mjs` | inline | item 2 (security guard in `memory.mjs`), item 5 (`install.mjs`) | pending | pending |
+| T3 | S1, S2, S4, S5 | Phase 0: Single-crate Rust CLI (`Cargo.toml`, `Cargo.lock`, `src/{lib,main,schema,state,host_port,export}.rs`) and `tests/{schema,state,hermetic_export}_test.rs` | inline | item 2 (security/hermeticity gates), item 5 (Cargo deps) | pending | pending |
+| T4 | S1, S4, S6 | Phase 1: `HostCapabilityPort` yield/resume `compile --step` loop, standalone CLI-worker fallback, Nano Banana client, and `src/eval.rs` Stage 0–2 funnel + grader personas | pending | — | — | pending |
+| T5 | S1, S6 | Phase 1: `127.0.0.1` `axum` Local Browser Review Studio (`src/review_ui.rs`, `src/review_ui.html`) with `Host` + session token + path-traversal checks | pending | — | — | pending |
+| T6 | S1, S6 | Phase 2: Generic `PreviewProfile` runner (`src/preview.rs`) with OS process-tree containment, secret env scrubbing, and log watermarks | pending | — | — | pending |
+| T7 | S1, S6 | Phase 2: `packs/web-localhost/` and `packs/assisted-external/` declarative Domain Packs | pending | — | — | pending |
+| T8 | S1, S3, S6 | Phase 3: `packs/roblox-vfx/` Domain Pack + end-to-end standalone export benchmarks | pending | — | — | pending |
+
+## Log
+
+*   **L1 (2026-12-27):** Original request: "Tengo una súper idea para desarrollar llamado o que pienso llamar Workflow Creator. Es un sistema arnés de skill para que la gente se conecte para crear cualquier tipo de workflow para cualquier tipo de necesidad, no importa de qué sea... que se va a crear independientemente para que funcione independientemente del Workflow Creator."
+*   **L2 (2026-12-27):** Multi-host correction: "lo unico que no seria algo unico de antigravity la idea es usarlo en cualquier lado"
+*   **L3 (2026-12-27):** Runtime & fallback memory decision: Rust engine + plain-text `.mjs` exports; JSONL plain-text fallback with direct `engram` upgrade path.
+*   **L4 (2026-12-28):** Research scanner & Lean architecture decision: default `NastaFour/prompt-shield` in Research phase; adopted Lean Stage-8 architecture (`Utilicemos la liviana entonces.`).
+*   **L5 (2026-12-28):** Authorization to begin Phase 0: "Sí."

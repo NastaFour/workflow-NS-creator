@@ -134,7 +134,7 @@ flowchart LR
   end
 
   subgraph Z3["Zone 3: Standalone Export ({target}/{slug}/)"]
-    Bundle["AGENTS.md + SKILL.md + config.default.json"] -->|"invokes"| Floors["verify-floors.mjs + install.mjs"]
+    Bundle["rules/AGENTS.md + SKILL.md + config.default.json"] -->|"invokes"| Floors["verify-floors.mjs + install.mjs"]
     Floors -->|"reads/writes"| Mem["engram CLI or Append-Only JSONL"]
   end
 
@@ -142,7 +142,7 @@ flowchart LR
   Schema -->|"Atomic Rename / Backup Swap"| Bundle
 ```
 
-1.  **Zone 1 (`workflow-creator` Single Rust Crate):** Runs as a native CLI binary paired with `AGENTS.md`, `skills/workflow-creator/SKILL.md`, and multi-host plugin manifests (`plugin.json`, `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`). Per-run state, checkpoints, event logs, and defect records live as plain JSON/JSONL files under `<OS-LocalAppData>/WorkflowCreator/runs/<run_id>/` (`state.json`, `events.jsonl`, `issues.json`). Deduplicated defect clusters from `issues.json` feed back into the next outer iteration as negative structural constraints.
+1.  **Zone 1 (`workflow-creator` Single Rust Crate):** Runs as a native CLI binary paired with `rules/AGENTS.md`, `skills/workflow-creator/SKILL.md`, and multi-host plugin manifests (`plugin.json`, `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`). Per-run state, checkpoints, event logs, and defect records live as plain JSON/JSONL files under `<OS-LocalAppData>/WorkflowCreator/runs/<run_id>/` (`state.json`, `events.jsonl`, `issues.json`). Deduplicated defect clusters from `issues.json` feed back into the next outer iteration as negative structural constraints.
 2.  **Zone 2 (Staging Hermeticity & Security Gate):** Creates a hidden sibling staging folder inside `<target>`'s parent directory so the final rename stays on the same filesystem volume. Strips `__pycache__` and `*.pyc`, runs `skill-spector.mjs --strict`, [NastaFour/prompt-shield](https://github.com/NastaFour/prompt-shield) (`safe_read.py`), and `validate-skills.mjs --strict` (plus built-in Rust baseline checks), validates offline manifest schemas (plus `agy plugin validate --strict` when `agy` is on `PATH`), and rejects any inward path pointing back to Workflow Creator before committing via atomic rename.
 3.  **Zone 3 (Standalone Exported Bundle):** Ships plain-text manifests, `SKILL.md`, `config.default.json`, `evals/evals.json`, Domain Pack rules, and `Node v20.12+ / v22 LTS` scripts (`verify-floors.mjs`, `memory.mjs`, and a shared `skill-sync`-derived `install.mjs`). Contains zero compiled binaries and zero duplicated preview orchestrators.
 
@@ -182,7 +182,7 @@ Evaluation short-circuits across three stages so broken candidates never waste L
 
 #### 4. Floor-vs-Motif Contract & Lean `Engram-First` / Append-Only JSONL Memory
 
-*   **Single Config Authority:** `skills/<slug>/config.default.json` holds all tunable thresholds (`variance_level`, `freeze_learning`, `memory_recall_max_tokens`, `memory_recall_top_k`, `verify_cmd`, `log_watch_globs`). `AGENTS.md` and `SKILL.md` reference keys symbolically rather than duplicating values.
+*   **Single Config Authority:** `skills/<slug>/config.default.json` holds all tunable thresholds (`variance_level`, `freeze_learning`, `memory_recall_max_tokens`, `memory_recall_top_k`, `verify_cmd`, `log_watch_globs`). `rules/AGENTS.md` and `SKILL.md` reference keys symbolically rather than duplicating values.
 *   **Style-Blind Floors vs. Anti-Anchors:** Compiled `SKILL.md` files split rules into `## Hard Invariant Floors` (positive engineering/physics requirements) and `## Creative Variance & Anti-Anchors` (prior exemplar motifs excluded during new creative concepts).
 *   **Minimal Dual-Mode Memory:** When `engram` is installed on the host, exported workflows call the `engram` CLI (`engram search|save|delete|sync`) directly. When absent, `memory.mjs` stores **post-approval** active lessons in append-only plain-text JSONL (`memory/observations.jsonl` for workflow seeds; `<OS-LocalAppData>/WorkflowMemory/personal-observations.jsonl` for cross-workflow preferences, `schema_version: "1.0"`) filtered by `layer`, `motif_tags`, keywords, and recency (targeting `< 2 ms` under 500 entries and `< 5 ms` up to 1,000 entries). Prompt-injection checks in `memory.mjs` use non-contiguous token-set predicates so `safe_read.py` exits `0` on emitted scripts. `forget <topic_key>` performs an atomic sibling temp-file rewrite while ignoring truncated tail lines.
 *   **Exported Script Updates:** Updating helper scripts in an older export uses `workflow-creator export --update-scripts --target <path>` reviewed via `git diff`, avoiding a stateful SHA-256 kernel upgrade orchestrator.
@@ -531,7 +531,7 @@ predicates = "3"
 
 1.  **`Cargo.toml` & `Cargo.lock` (Create — Phase 0):** Single-crate package manifest using the `[dependencies]` block above; seed `Cargo.lock` via `cargo generate-lockfile`.
 2.  **`.gitignore` (Create — Phase 0):** Ignore `/target/`, `/.workflow-creator/`, `.preview-lease.json`, and `*.pyc`/`__pycache__/`; track `docs/designs/`, `templates/`, and `packs/`.
-3.  **`AGENTS.md` (Create — Phase 0):** Repository map, build/test commands, `Compile / Run / Evolve` entry instructions, and mandatory `NastaFour/prompt-shield` Research rule.
+3.  **`rules/AGENTS.md` (Create — Phase 0):** Repository map, build/test commands, `Compile / Run / Evolve` entry instructions, and mandatory `NastaFour/prompt-shield` Research rule.
 4.  **`plugin.json`, `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json` (Create — Phase 0):** Compatibility manifests matching the 10-key Antigravity contract (`logo: "assets/logo.svg"`, 3 `suggestedPrompts`, `author: { name }`) and Claude/Codex contracts.
 5.  **`assets/logo.svg` (Create — Phase 0):** Square `256x256` transparent-background SVG icon with `10%` outer margin and contrast suitable for light and dark UIs.
 6.  **`install.mjs` (Create — Phase 0):** Single shared installer script derived from `skill-sync` (auto-discovers slug from sibling `plugin.json`, detects all supported agent directories including Antigravity, Claude Code, Codex, Cursor, Windsurf, Copilot, OpenCode, Gemini CLI; uses Windows `'junction'` with directory-copy fallback and records SHA-256 hashes in `.install-receipt.json` for `--uninstall`). Embedded verbatim into exported bundles during `export`.
@@ -567,7 +567,7 @@ Run all commands from the repository root. Set `$SKILLS_GV_ROOT` to your local `
 *   **Security & Skill Gates (`$SKILLS_GV_ROOT` / `NastaFour/prompt-shield`):**
     *   `node "$SKILLS_GV_ROOT/00-meta-skills/skill-spector/scripts/skill-spector.mjs" . --strict`
     *   `python "$SKILLS_GV_ROOT/03-ai-ml/prompt-shield/scripts/safe_read.py" . --paranoia 9 --decode-depth 8 --quarantine-strictness 10` (excluding `target/` and `.git/`)
-    *   `node "$SKILLS_GV_ROOT/00-meta-skills/skill-validator/scripts/validate-skills.mjs" skills --strict --harness-check`
+    *   `node "$SKILLS_GV_ROOT/00-meta-skills/skill-validator/scripts/validate-skills.mjs" skills --strict --skip-index-sync --harness-check`
 *   **Multi-Host Plugin Validation & Hermetic Export Smoke Test:**
     *   `agy plugin validate . --strict` (when `agy` is installed)
     *   `cargo run -- export --spec packs/web-localhost/sample.spec.json --run-id smoke --target <temp-dir> --force`
