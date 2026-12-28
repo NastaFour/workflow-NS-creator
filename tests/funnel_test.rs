@@ -252,7 +252,7 @@ fn compile_step_roundtrip_and_circuit_breaker() -> Result<(), Box<dyn std::error
     assert_eq!(st.budget_tokens_used, 500);
 
     // Budget breaker triggers exit 4 error variant.
-    let mut tight = spec;
+    let mut tight = spec.clone();
     tight.breakers.max_budget_tokens = 100;
     let _ = compile_step(temp.path(), &tight, "run-budget", None)?;
     let err = compile_step(
@@ -264,6 +264,36 @@ fn compile_step_roundtrip_and_circuit_breaker() -> Result<(), Box<dyn std::error
     assert!(matches!(
         err,
         Err(HostPortError::CircuitBreaker(RunStatus::FailedBudget))
+    ));
+
+    // SecurityBlocked is terminal: re-invoking compile_step must stay Quarantined.
+    let mut blocked_state = RunState {
+        run_id: "run-blocked".to_string(),
+        workflow_slug: spec.workflow_slug.clone(),
+        status: RunStatus::SecurityBlocked,
+        current_iter: 1,
+        budget_tokens_used: 0,
+        nano_research_calls: 0,
+        nano_asset_calls: 0,
+        consecutive_stagnant_rounds: 0,
+        updated_at_ms: now_ms(),
+    };
+    workflow_creator::state::save_run_state(temp.path(), &blocked_state)?;
+    let blocked_err = compile_step(temp.path(), &spec, "run-blocked", Some(json!({})));
+    assert!(matches!(
+        blocked_err,
+        Err(HostPortError::Quarantined { .. })
+    ));
+
+    // Traversal run_id is rejected before any path join.
+    blocked_state.run_id = "../escape".to_string();
+    assert!(workflow_creator::state::save_run_state(temp.path(), &blocked_state).is_err());
+    let bad_run = compile_step(temp.path(), &spec, "../escape", None);
+    assert!(matches!(
+        bad_run,
+        Err(HostPortError::State(
+            workflow_creator::state::StateError::InvalidRunId(_)
+        ))
     ));
     Ok(())
 }

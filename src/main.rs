@@ -12,7 +12,7 @@ use workflow_creator::review_ui::{run_headless_review, start_review_server, Revi
 use workflow_creator::schema::{
     resolve_os_appdata_dir, validate_spec, EvalsSpec, SchemaError, WorkflowSpec,
 };
-use workflow_creator::state::static_eta_prior;
+use workflow_creator::state::{is_valid_run_id, static_eta_prior, StateError};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -196,6 +196,10 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
                     eprintln!("schema error: {err}");
                     Ok(2)
                 }
+                Err(HostPortError::State(StateError::InvalidRunId(bad))) => {
+                    eprintln!("invalid run_id: {bad}");
+                    Ok(2)
+                }
                 Err(HostPortError::Quarantined { coordinates }) => {
                     if json {
                         println!(
@@ -282,6 +286,10 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
             feedback_file,
             json,
         } => {
+            if !is_valid_run_id(&run_id) {
+                eprintln!("invalid run_id: {run_id}");
+                return Ok(2);
+            }
             let appdata = resolve_os_appdata_dir()?;
             let state = ReviewStatePayload {
                 run_id: run_id.clone(),
@@ -341,6 +349,10 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
             skip_external_scanners,
             json,
         } => {
+            if !is_valid_run_id(&run_id) {
+                eprintln!("invalid run_id: {run_id}");
+                return Ok(2);
+            }
             let opts = ExportOptions {
                 spec_path: spec,
                 run_id,

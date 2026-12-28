@@ -172,5 +172,9 @@ fn headless_review_persists_feedback_file() -> Result<(), Box<dyn std::error::Er
     assert!(res.is_some());
     let persisted = run_dir(temp.path(), "hl-run").join("feedback.json");
     assert!(persisted.is_file());
+
+    // Reject path traversal in run_id.
+    let bad_res = run_headless_review(temp.path(), &sample_state("../escape"), None);
+    assert!(bad_res.is_err());
     Ok(())
 }

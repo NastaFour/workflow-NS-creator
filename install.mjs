@@ -207,7 +207,7 @@ function copyBundleEntries(bundleRoot, destDir, useSymlink, dryRun, ownedEntries
   if (useSymlink) {
     return linkOrCopyDir(bundleRoot, destDir, true, dryRun, ownedEntries, ownedPaths);
   }
-  const allow = ["plugin.json", "rules", "AGENTS.md", "install.mjs", "assets", "skills", "evals", "memory", ".claude-plugin", ".codex-plugin"];
+  const allow = ["plugin.json", "rules", "AGENTS.md", "agents", "install.mjs", "assets", "skills", "evals", "memory", ".claude-plugin", ".codex-plugin"];
   let count = 0;
   for (const name of allow) {
     const src = join(bundleRoot, name);

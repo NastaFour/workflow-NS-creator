@@ -687,6 +687,11 @@ pub fn compile_step(
 ) -> Result<CompileStepEnvelope, HostPortError> {
     validate_spec(spec)?;
     let mut state = load_or_init_run_state(appdata_dir, spec, run_id)?;
+    if state.status == RunStatus::SecurityBlocked {
+        return Err(HostPortError::Quarantined {
+            coordinates: vec!["state:SECURITY_BLOCKED".to_string()],
+        });
+    }
     let eta = static_eta_prior(&spec.pack);
 
     let cursor_opt = load_cursor(appdata_dir, run_id)?;

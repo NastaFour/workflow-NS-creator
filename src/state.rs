@@ -18,6 +18,23 @@ pub enum StateError {
     Json(#[from] serde_json::Error),
     #[error("snapshot not found for iter {0}")]
     SnapshotNotFound(u64),
+    #[error("invalid run_id `{0}`: must match [A-Za-z0-9_-]{{1,64}}")]
+    InvalidRunId(String),
+}
+
+pub fn is_valid_run_id(run_id: &str) -> bool {
+    !run_id.is_empty()
+        && run_id.len() <= 64
+        && run_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn ensure_valid_run_id(run_id: &str) -> Result<(), StateError> {
+    if !is_valid_run_id(run_id) {
+        return Err(StateError::InvalidRunId(run_id.to_string()));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +141,7 @@ pub fn run_dir(appdata_dir: &Path, run_id: &str) -> PathBuf {
 }
 
 pub fn save_run_state(appdata_dir: &Path, state: &RunState) -> Result<PathBuf, StateError> {
+    ensure_valid_run_id(&state.run_id)?;
     let dir = run_dir(appdata_dir, &state.run_id);
     fs::create_dir_all(&dir)?;
     let path = dir.join("state.json");
@@ -135,12 +153,14 @@ pub fn save_run_state(appdata_dir: &Path, state: &RunState) -> Result<PathBuf, S
 }
 
 pub fn load_run_state(appdata_dir: &Path, run_id: &str) -> Result<RunState, StateError> {
+    ensure_valid_run_id(run_id)?;
     let path = run_dir(appdata_dir, run_id).join("state.json");
     let raw = fs::read_to_string(path)?;
     Ok(serde_json::from_str(&raw)?)
 }
 
 pub fn append_event(appdata_dir: &Path, event: &EventEntry) -> Result<(), StateError> {
+    ensure_valid_run_id(&event.run_id)?;
     let dir = run_dir(appdata_dir, &event.run_id);
     fs::create_dir_all(&dir)?;
     let path = dir.join("events.jsonl");
@@ -155,6 +175,7 @@ pub fn record_issue(
     run_id: &str,
     issue: IssueEntry,
 ) -> Result<Vec<IssueEntry>, StateError> {
+    ensure_valid_run_id(run_id)?;
     let mut issues = load_issues(appdata_dir, run_id)?;
     if !issues
         .iter()
@@ -172,6 +193,7 @@ pub fn record_issue(
 }
 
 pub fn load_issues(appdata_dir: &Path, run_id: &str) -> Result<Vec<IssueEntry>, StateError> {
+    ensure_valid_run_id(run_id)?;
     let path = run_dir(appdata_dir, run_id).join("issues.json");
     if !path.exists() {
         return Ok(Vec::new());
@@ -186,6 +208,7 @@ pub fn snapshot_iteration(
     iter: u64,
     workspace_dir: &Path,
 ) -> Result<PathBuf, StateError> {
+    ensure_valid_run_id(run_id)?;
     let dest = run_dir(appdata_dir, run_id)
         .join("snapshots")
         .join(format!("iter-{iter}"));
@@ -204,6 +227,7 @@ pub fn rollback_to_iteration(
     target_iter: u64,
     workspace_dir: &Path,
 ) -> Result<(), StateError> {
+    ensure_valid_run_id(run_id)?;
     let src = run_dir(appdata_dir, run_id)
         .join("snapshots")
         .join(format!("iter-{target_iter}"));

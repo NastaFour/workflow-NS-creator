@@ -16,7 +16,9 @@ use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 
 use crate::schema::{FeedbackSubmission, FinalistCard};
-use crate::state::{append_event, now_ms, run_dir, EventEntry, StateError, StaticEtaPrior};
+use crate::state::{
+    append_event, is_valid_run_id, now_ms, run_dir, EventEntry, StateError, StaticEtaPrior,
+};
 
 const REVIEW_HTML: &str = include_str!("review_ui.html");
 
@@ -295,6 +297,11 @@ pub async fn start_review_server(
     appdata_dir: PathBuf,
     state: ReviewStatePayload,
 ) -> Result<RunningReviewServer, ReviewUiError> {
+    if !is_valid_run_id(&state.run_id) {
+        return Err(ReviewUiError::State(StateError::InvalidRunId(
+            state.run_id.clone(),
+        )));
+    }
     let token = generate_session_token()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -345,6 +352,11 @@ pub fn run_headless_review(
     state: &ReviewStatePayload,
     feedback_file: Option<&Path>,
 ) -> Result<Option<FeedbackSubmission>, ReviewUiError> {
+    if !is_valid_run_id(&state.run_id) {
+        return Err(ReviewUiError::State(StateError::InvalidRunId(
+            state.run_id.clone(),
+        )));
+    }
     let dir = run_dir(appdata_dir, &state.run_id);
     fs::create_dir_all(&dir)?;
     fs::write(
