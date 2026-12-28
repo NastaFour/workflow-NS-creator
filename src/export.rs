@@ -129,7 +129,7 @@ fn has_secret_token(text: &str) -> bool {
     ];
     for (p1, p2, min_tail) in prefixes {
         let prefix = format!("{p1}{p2}");
-        if let Some(idx) = text.find(&prefix) {
+        for (idx, _) in text.match_indices(&prefix) {
             let tail = &text[idx + prefix.len()..];
             let count = tail
                 .chars()

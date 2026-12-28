@@ -182,3 +182,66 @@ test("save rejects unsafe token-cluster payloads with exit code 3", () => {
     rmSync(ctx.root, { recursive: true, force: true });
   }
 });
+
+test("save mirrors to engram CLI while keeping get, inspect, anti-anchors, and forget consistent", (t) => {
+  const probe = spawnSync("engram", ["version"], { encoding: "utf8", windowsHide: true });
+  if (probe.error || probe.status !== 0) {
+    t.skip("engram CLI not installed on this host");
+    return;
+  }
+  const ctx = setupBundle();
+  const engramData = join(ctx.root, "engram-data");
+  mkdirSync(engramData, { recursive: true });
+  try {
+    const envWithEngram = {
+      ...process.env,
+      WC_APPDATA_DIR: ctx.appdata,
+      ENGRAM_DATA_DIR: engramData,
+      ENGRAM_NO_UPDATE_CHECK: "1",
+    };
+    const runWithEngram = (args) =>
+      spawnSync(
+        process.execPath,
+        [MEMORY_SCRIPT, ...args, "--root", ctx.root, "--config", join(ctx.skillDir, "config.default.json")],
+        { env: envWithEngram, encoding: "utf8" },
+      );
+
+    const saved = runWithEngram([
+      "save",
+      "--topic-key",
+      "workflow/vfx-demo/engram-parity",
+      "--title",
+      "Engram parity rule",
+      "--layer",
+      "floor_invariant",
+      "--content",
+      "What: Mirrors to engram and keeps local JSONL inspectable.",
+    ]);
+    assert.equal(saved.status, 0, saved.stderr);
+    const savedObj = JSON.parse(saved.stdout);
+    assert.equal(savedObj.backend, "engram+jsonl");
+    assert.equal(savedObj.engram_mirrored, true);
+
+    const got = runWithEngram(["get", "workflow/vfx-demo/engram-parity"]);
+    assert.equal(got.status, 0, got.stderr);
+    assert.equal(JSON.parse(got.stdout).record.title, "Engram parity rule");
+
+    const inspected = runWithEngram(["inspect"]);
+    assert.equal(inspected.status, 0, inspected.stderr);
+    assert.equal(JSON.parse(inspected.stdout).counts.workflow, 1);
+
+    const searched = runWithEngram(["search", "Engram parity"]);
+    assert.equal(searched.status, 0, searched.stderr);
+    const searchedObj = JSON.parse(searched.stdout);
+    assert.equal(searchedObj.backend, "engram");
+    assert.ok(searchedObj.raw.includes("Engram parity rule"));
+
+    const forgot = runWithEngram(["forget", "workflow/vfx-demo/engram-parity"]);
+    assert.equal(forgot.status, 0, forgot.stderr);
+    const forgotObj = JSON.parse(forgot.stdout);
+    assert.equal(forgotObj.removed, 1);
+    assert.ok(typeof forgotObj.engram_note === "string");
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});

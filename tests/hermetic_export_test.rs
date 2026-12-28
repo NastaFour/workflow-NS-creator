@@ -149,10 +149,17 @@ fn static_scanner_blocks_secrets_paths_inward_refs_unrestricted_bash_and_pyc(
         "---\nname: bad-flow\ndescription: \"Bad\"\nallowed-tools: Bash\n---\n",
     )?;
     let fake_key = format!("{}{}1234567890ABCDEFGHIJ", "AI", "za");
+    let fake_sk = format!("{}{}1234567890abcdefghijklmnop", "sk", "-");
     let abs_path = format!("{}:/{}", "C", "Users/alice/secret.txt");
     fs::write(
         root.join("leak.txt"),
-        format!("{fake_key}\n{abs_path}\ncrates/wc-core/src/lib.rs\n"),
+        format!(
+            "task-runner risk-free disk-space\n{fake_key}\n{abs_path}\ncrates/wc-core/src/lib.rs\n"
+        ),
+    )?;
+    fs::write(
+        root.join("sk_after_hyphen.txt"),
+        format!("task-runner risk-free disk-space {fake_sk}\n"),
     )?;
     fs::write(root.join("orphan.pyc"), b"pyc")?;
 
@@ -160,6 +167,12 @@ fn static_scanner_blocks_secrets_paths_inward_refs_unrestricted_bash_and_pyc(
     let ids: Vec<&str> = findings.iter().map(|f| f.rule_id.as_str()).collect();
     assert!(ids.contains(&"SKILL-FRONTMATTER"), "got {ids:?}");
     assert!(ids.contains(&"SECRET-LITERAL"), "got {ids:?}");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.rule_id == "SECRET-LITERAL" && f.rel_path == "sk_after_hyphen.txt"),
+        "expected SECRET-LITERAL in sk_after_hyphen.txt, got {findings:?}"
+    );
     assert!(ids.contains(&"HOST-ABSOLUTE-PATH"), "got {ids:?}");
     assert!(ids.contains(&"INWARD-CREATOR-REF"), "got {ids:?}");
     assert!(ids.contains(&"SC8-ORPHAN-BYTECODE"), "got {ids:?}");

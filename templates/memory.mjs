@@ -245,8 +245,8 @@ function cmdSearch(paths, config, args) {
   const topK = args.flags["top-k"] ? Number(args.flags["top-k"]) : config.memory_recall_top_k;
   const maxTokens = config.memory_recall_max_tokens ?? DEFAULT_MAX_TOKENS;
 
-  if (hasEngramCli(Boolean(args.flags["local-only"]))) {
-    const res = spawnSync("engram", ["search", query], {
+  if (!antiAnchors && hasEngramCli(Boolean(args.flags["local-only"]))) {
+    const res = spawnSync("engram", ["search", query, "--project", paths.slug], {
       encoding: "utf8",
       timeout: 5000,
       windowsHide: true,
@@ -358,21 +358,28 @@ function cmdSave(paths, config, args) {
     updated_at_ms: now,
   };
 
-  if (hasEngramCli(Boolean(args.flags["local-only"]))) {
-    const res = spawnSync(
-      "engram",
-      ["save", "--topic-key", topicKey, "--title", title, "--type", type, "--content", content],
-      { encoding: "utf8", timeout: 5000, windowsHide: true },
-    );
-    if (!res.error && res.status === 0) {
-      return { backend: "engram", saved: record };
-    }
-  }
-
   const destFile = scope === "personal" ? paths.personalFile : paths.workflowFile;
   mkdirSync(dirname(destFile), { recursive: true });
   appendFileSync(destFile, JSON.stringify(record) + "\n", "utf8");
-  return { backend: "jsonl", file: destFile, saved: record };
+
+  let engramMirrored = false;
+  if (hasEngramCli(Boolean(args.flags["local-only"]))) {
+    const engramScope = scope === "personal" ? "personal" : "project";
+    const engramMsg = `[${topicKey}] [${layer}] ${content}`;
+    const res = spawnSync(
+      "engram",
+      ["save", title, engramMsg, "--type", type, "--scope", engramScope, "--project", paths.slug],
+      { encoding: "utf8", timeout: 5000, windowsHide: true },
+    );
+    engramMirrored = !res.error && res.status === 0;
+  }
+
+  return {
+    backend: engramMirrored ? "engram+jsonl" : "jsonl",
+    engram_mirrored: engramMirrored,
+    file: destFile,
+    saved: record,
+  };
 }
 
 function cmdInspect(paths, config) {
@@ -412,7 +419,12 @@ function cmdForget(paths, args) {
       writeJsonlAtomic(file, kept);
     }
   }
-  return { topic_key: topicKey, removed, skipped_corrupt_lines: skippedCorrupt };
+  const out = { topic_key: topicKey, removed, skipped_corrupt_lines: skippedCorrupt };
+  if (hasEngramCli(Boolean(args.flags["local-only"]))) {
+    out.engram_note =
+      "Removed from local JSONL mirror. Engram CLI `delete` requires an observation ID; run `engram search` and `engram delete <obs_id>` if also mirrored.";
+  }
+  return out;
 }
 
 function cmdFreeze(paths, config, args) {
