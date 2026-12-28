@@ -1,0 +1,21 @@
+{
+  "pack_version": "1.0",
+  "name": "roblox-vfx",
+  "display_name": "Roblox Studio VFX",
+  "supports_webp_helper": false,
+  "preview_profile": {
+    "launch_cmd": "echo roblox-studio-preview",
+    "ready_probe": {
+      "kind": "log_glob",
+      "url": null
+    },
+    "capture_cmd": null,
+    "ttl_secs": 90,
+    "kill_on_cleanup": false,
+    "log_watch_globs": [
+      "logs/*.log"
+    ],
+    "mutex_name": "roblox-studio"
+  },
+  "rules_file": "rules.md"
+}

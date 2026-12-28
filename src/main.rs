@@ -8,6 +8,10 @@ use clap::{Parser, Subcommand};
 use workflow_creator::eval::{run_stage0, run_stage1};
 use workflow_creator::export::{export_bundle, ExportError, ExportOptions};
 use workflow_creator::host_port::{compile_step, run_doctor, HostPortError};
+use workflow_creator::preview::{
+    allocate_ephemeral_port, capture_log_watermarks, reap_stale_lease, save_preview_state,
+    AdvisoryMutex, PreviewLifecycleState, PreviewStateRecord,
+};
 use workflow_creator::review_ui::{run_headless_review, start_review_server, ReviewStatePayload};
 use workflow_creator::schema::{
     resolve_os_appdata_dir, validate_spec, EvalsSpec, SchemaError, WorkflowSpec,
@@ -81,6 +85,17 @@ enum Commands {
         headless: bool,
         #[arg(long)]
         feedback_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prepare a live preview session: reap stale leases, check mutex, and capture log watermarks.
+    Preview {
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long)]
+        run_id: String,
+        #[arg(long, default_value = ".")]
+        workdir: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -338,6 +353,70 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
                 }
             }
             server.shutdown().await;
+            Ok(0)
+        }
+        Commands::Preview {
+            spec,
+            run_id,
+            workdir,
+            json,
+        } => {
+            if !is_valid_run_id(&run_id) {
+                eprintln!("invalid run_id: {run_id}");
+                return Ok(2);
+            }
+            let parsed_spec = load_spec_file(&spec)?;
+            if let Err(err) = validate_spec(&parsed_spec) {
+                eprintln!("schema error: {err}");
+                return Ok(2);
+            }
+            let appdata = resolve_os_appdata_dir()?;
+            let reaped = reap_stale_lease(&appdata, &run_id)?;
+            let _mutex_guard = if let Some(mutex_name) = &parsed_spec.preview_profile.mutex_name {
+                Some(AdvisoryMutex::acquire(
+                    &appdata,
+                    mutex_name,
+                    &run_id,
+                    parsed_spec.preview_profile.ttl_secs,
+                )?)
+            } else {
+                None
+            };
+            let port = allocate_ephemeral_port()?;
+            let watermarks =
+                capture_log_watermarks(&workdir, &parsed_spec.preview_profile.log_watch_globs)?;
+            let lifecycle = if parsed_spec.preview_profile.kill_on_cleanup {
+                PreviewLifecycleState::Validated
+            } else {
+                PreviewLifecycleState::AwaitingHumanObservation
+            };
+            let record = PreviewStateRecord {
+                run_id: run_id.clone(),
+                state: lifecycle,
+                log_watermarks: watermarks,
+                artifacts: Vec::new(),
+            };
+            let state_path = save_preview_state(&appdata, &record)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "run_id": run_id,
+                        "pack": parsed_spec.pack,
+                        "port": port,
+                        "reaped_stale_lease": reaped,
+                        "state_path": state_path,
+                        "state": record.state,
+                        "watermarks_count": record.log_watermarks.len(),
+                    }))?
+                );
+            } else {
+                println!(
+                    "Preview prepared for {run_id} (pack={}, port={port}, watermarks={})",
+                    parsed_spec.pack,
+                    record.log_watermarks.len()
+                );
+            }
             Ok(0)
         }
         Commands::Export {

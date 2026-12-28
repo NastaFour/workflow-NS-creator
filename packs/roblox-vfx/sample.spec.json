@@ -1,0 +1,49 @@
+{
+  "spec_version": "1.0",
+  "workflow_slug": "roblox-vfx-studio",
+  "display_name": "Roblox Vfx Studio",
+  "visual": true,
+  "pack": "roblox-vfx",
+  "preview_profile": {
+    "launch_cmd": "echo roblox-studio-preview",
+    "ready_probe": {
+      "kind": "log_glob",
+      "url": null
+    },
+    "capture_cmd": null,
+    "ttl_secs": 90,
+    "kill_on_cleanup": false,
+    "log_watch_globs": [
+      "logs/*.log"
+    ],
+    "mutex_name": "roblox-studio"
+  },
+  "export_target_dir": "../exported-roblox-vfx-studio",
+  "objective": {
+    "primary_goal": "Create high-craft Roblox Studio VFX across anticipation, activation, peak, and dissipation phases respecting physics and performance floors.",
+    "ears_requirements": [
+      "WHEN spawning particle or debris effects THE SYSTEM SHALL assign FX collision safety and guaranteed Debris or Destroy cleanup.",
+      "WHEN generating a new VFX concept THE SYSTEM SHALL exclude prior exemplar color and geometry motifs unless explicitly requested."
+    ],
+    "non_goals": [
+      "Do not modify unsaved user scenes outside a disposable preview place or Workspace.__WorkflowPreview_<run_id>.",
+      "Do not attempt to generate complex 3D meshes via 2D image generators."
+    ],
+    "references": []
+  },
+  "floors": {
+    "security_pass": 1.0,
+    "effectiveness_pass1": 0.9,
+    "reliability_pass3": 0.8,
+    "objective_alignment": 0.85
+  },
+  "breakers": {
+    "max_iterations": 6,
+    "max_inner_retries": 2,
+    "max_candidates_per_iter": 3,
+    "max_budget_tokens": 250000,
+    "max_nano_research_calls": 4,
+    "max_nano_asset_calls": 6,
+    "stagnation_rounds": 3
+  }
+}

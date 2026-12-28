@@ -53,11 +53,15 @@ Inspects `node`, `python`, `cargo`, `agy`, `engram`, `GEMINI_API_KEY`, Chromium/
     workflow-creator eval --spec <spec.json> --candidate <candidate-dir> --stage 0 --json
     workflow-creator eval --spec <spec.json> --candidate <candidate-dir> --stage 1 --json
     ```
-5.  Open the `127.0.0.1` Review Studio (or pass `--headless [--feedback-file <file.json>]` over SSH):
+5.  Prepare a live preview session (reaping stale leases, acquiring optional mutex, and capturing log watermarks):
+    ```bash
+    workflow-creator preview --spec <spec.json> --run-id <run-id> [--workdir <dir>] --json
+    ```
+6.  Open the `127.0.0.1` Review Studio (or pass `--headless [--feedback-file <file.json>]` over SSH):
     ```bash
     workflow-creator review --run-id <run-id> --pack <pack> [--headless] --json
     ```
-6.  Export the validated standalone bundle outside the compiler directory:
+7.  Export the validated standalone bundle outside the compiler directory:
     ```bash
     workflow-creator export --spec <spec.json> --run-id <run-id> --target <export-parent-dir> --force --json
     ```
@@ -66,6 +70,8 @@ Inspects `node`, `python`, `cargo`, `agy`, `engram`, `GEMINI_API_KEY`, Chromium/
     *   Exit `2`: invalid specification or CLI arguments.
     *   Exit `3`: `SECURITY_BLOCKED` or `QUARANTINED` — resolve findings before retrying.
     *   Exit `4`: circuit breaker reached (`FAILED_BUDGET` or `STAGNATED`).
+
+See [references/rubrics-and-packs.md](references/rubrics-and-packs.md) for the 6-axis evaluation rubric and built-in Domain Packs (`web-localhost`, `assisted-external`, `roblox-vfx`).
 
 ### 3. Run & Evolve Modes (Inside Exported Bundles)
 
