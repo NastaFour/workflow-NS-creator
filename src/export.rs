@@ -553,6 +553,7 @@ pub fn export_bundle(opts: &ExportOptions) -> Result<ExportResult, ExportError> 
             url: None,
         },
         skills: "./skills/".to_string(),
+        agents: None,
     };
 
     let exported_cfg = ExportedConfig {

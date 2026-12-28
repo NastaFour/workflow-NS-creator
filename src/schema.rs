@@ -351,6 +351,8 @@ pub struct ExternalPluginManifest {
     pub description: String,
     pub author: PluginAuthor,
     pub skills: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
