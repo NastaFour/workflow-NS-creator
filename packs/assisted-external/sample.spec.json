@@ -1,0 +1,49 @@
+{
+  "spec_version": "1.0",
+  "workflow_slug": "external-engine-mod",
+  "display_name": "External Engine Mod",
+  "visual": true,
+  "pack": "assisted-external",
+  "preview_profile": {
+    "launch_cmd": "echo staged-for-external-engine",
+    "ready_probe": {
+      "kind": "log_glob",
+      "url": null
+    },
+    "capture_cmd": null,
+    "ttl_secs": 60,
+    "kill_on_cleanup": false,
+    "log_watch_globs": [
+      "Editor.log",
+      "Saved/Logs/*.log",
+      "logs/*.log"
+    ],
+    "mutex_name": null
+  },
+  "export_target_dir": "../exported-external-engine-mod",
+  "objective": {
+    "primary_goal": "Stage validated mod or scene deliverables for Unity, Unreal, or Hytale with delta log verification.",
+    "ears_requirements": [
+      "WHEN staging an external engine preview THE SYSTEM SHALL leave user-owned editor processes running on cleanup."
+    ],
+    "non_goals": [
+      "Do not terminate user-owned external editor processes."
+    ],
+    "references": []
+  },
+  "floors": {
+    "security_pass": 1.0,
+    "effectiveness_pass1": 0.9,
+    "reliability_pass3": 0.8,
+    "objective_alignment": 0.85
+  },
+  "breakers": {
+    "max_iterations": 6,
+    "max_inner_retries": 2,
+    "max_candidates_per_iter": 3,
+    "max_budget_tokens": 250000,
+    "max_nano_research_calls": 4,
+    "max_nano_asset_calls": 6,
+    "stagnation_rounds": 3
+  }
+}

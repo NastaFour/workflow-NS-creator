@@ -1,0 +1,23 @@
+{
+  "pack_version": "1.0",
+  "name": "assisted-external",
+  "display_name": "Assisted External Engine (Unity / Unreal / Hytale)",
+  "supports_webp_helper": false,
+  "preview_profile": {
+    "launch_cmd": "echo staged-for-external-engine",
+    "ready_probe": {
+      "kind": "log_glob",
+      "url": null
+    },
+    "capture_cmd": null,
+    "ttl_secs": 60,
+    "kill_on_cleanup": false,
+    "log_watch_globs": [
+      "Editor.log",
+      "Saved/Logs/*.log",
+      "logs/*.log"
+    ],
+    "mutex_name": null
+  },
+  "rules_file": "rules.md"
+}

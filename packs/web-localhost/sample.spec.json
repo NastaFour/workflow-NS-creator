@@ -1,0 +1,46 @@
+{
+  "spec_version": "1.0",
+  "workflow_slug": "portfolio-frontend",
+  "display_name": "Portfolio Frontend",
+  "visual": true,
+  "pack": "web-localhost",
+  "preview_profile": {
+    "launch_cmd": "npm run dev -- --port {port}",
+    "ready_probe": {
+      "kind": "http_get",
+      "url": "http://127.0.0.1:{port}/"
+    },
+    "capture_cmd": null,
+    "ttl_secs": 45,
+    "kill_on_cleanup": true,
+    "log_watch_globs": [],
+    "mutex_name": null
+  },
+  "export_target_dir": "../exported-portfolio-frontend",
+  "objective": {
+    "primary_goal": "Build responsive frontend pages matching the user's visual direction on localhost.",
+    "ears_requirements": [
+      "WHEN viewport is 390px wide THE SYSTEM SHALL render zero horizontal overflow.",
+      "WHEN serving on localhost THE SYSTEM SHALL pass HTTP readiness and accessibility contrast checks."
+    ],
+    "non_goals": [
+      "Do not copy trademarked logos or proprietary fonts from external references."
+    ],
+    "references": []
+  },
+  "floors": {
+    "security_pass": 1.0,
+    "effectiveness_pass1": 0.9,
+    "reliability_pass3": 0.8,
+    "objective_alignment": 0.85
+  },
+  "breakers": {
+    "max_iterations": 6,
+    "max_inner_retries": 2,
+    "max_candidates_per_iter": 3,
+    "max_budget_tokens": 250000,
+    "max_nano_research_calls": 4,
+    "max_nano_asset_calls": 6,
+    "stagnation_rounds": 3
+  }
+}

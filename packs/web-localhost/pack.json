@@ -1,0 +1,19 @@
+{
+  "pack_version": "1.0",
+  "name": "web-localhost",
+  "display_name": "Web Localhost Preview",
+  "supports_webp_helper": true,
+  "preview_profile": {
+    "launch_cmd": "npm run dev -- --port {port}",
+    "ready_probe": {
+      "kind": "http_get",
+      "url": "http://127.0.0.1:{port}/"
+    },
+    "capture_cmd": null,
+    "ttl_secs": 45,
+    "kill_on_cleanup": true,
+    "log_watch_globs": [],
+    "mutex_name": null
+  },
+  "rules_file": "rules.md"
+}
