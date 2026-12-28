@@ -16,3 +16,9 @@ Thumbs.db
 /*_report.md
 /concepts_brief.md
 /design_draft.md
+
+# CodeGraph local SQLite index (machine-specific; regenerate per checkout)
+/.codegraph/
+
+# Local environment overrides (never commit secrets)
+/.env
