@@ -5,9 +5,9 @@ Use this document to resume **Workflow Creator** on another PC (Windows, macOS, 
 ## Current Branch & Status
 
 *   **Repository:** `https://github.com/NastaFour/workflow-NS-creator`
-*   **Active Branch:** `feat/workflow-creator-phase0` (Phase 0 complete and `APPROVED` by independent read-only verifier; see `odd/tasks/workflow-creator.md`)
-*   **Default Branch:** `main` (holds baseline architecture spec `af77ba4`)
-*   **Completed Phase 0 Tasks:** `T1` (`0d6f1b7`), `T2` (`281146b`), `T3` (`dd01281`), verifier fixes (`e1bb99e`), logbook updates (`470afd6`, `f04ef1d`).
+*   **Active Branch:** `feat/workflow-creator-phase2-3` (Phases 0–3 complete; v1 implemented and verified — see `odd/tasks/workflow-creator.md`)
+*   **Remote Branches:** `main` (`af77ba4`), `feat/workflow-creator-phase0` (`11a63de`), `feat/workflow-creator-phase1` (`4407a1d`)
+*   **Completed Tasks:** `T1`–`T8` (all planned v1 phases complete: compiler core, standalone Node kernel, `HostCapabilityPort` + Nano Banana, 6-axis eval funnel + 4 grader personas, `127.0.0.1` Review Studio, `PreviewProfile` runner, and `web-localhost` / `assisted-external` / `roblox-vfx` Domain Packs).
 
 ## Locked Architectural Decisions
 
@@ -24,7 +24,7 @@ Use this document to resume **Workflow Creator** on another PC (Windows, macOS, 
 ### 1. Clone and Checkout
 
 ```bash
-git clone -b feat/workflow-creator-phase0 https://github.com/NastaFour/workflow-NS-creator.git
+git clone -b feat/workflow-creator-phase2-3 https://github.com/NastaFour/workflow-NS-creator.git
 cd workflow-NS-creator
 ```
 
@@ -63,7 +63,7 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 cargo build --release --locked
-node --test tests/node/memory_kernel.test.mjs tests/node/verify_floors.test.mjs tests/node/installer.test.mjs
+node --test tests/node/memory_kernel.test.mjs tests/node/verify_floors.test.mjs tests/node/installer.test.mjs tests/node/roblox_floors.test.mjs
 ./target/release/workflow-creator doctor --json
 ```
 
@@ -73,26 +73,20 @@ If `agy` is installed, also run:
 agy plugin validate . --strict
 ```
 
-## Next Work Queue (Phase 1)
+## Post-v1 Roadmap (Optional)
 
-### Non-Blocking Phase 0 Follow-Ups (Fold Into Phase 1)
+All planned v1 tasks (`T1`–`T8`, Phases 0–3) are implemented. Optional future work tracked in `docs/designs/workflow-creator.md`:
 
-1.  **`install.mjs`:** Use a per-slug install receipt (instead of sharing one global `.install-receipt.json`), detect dangling symlinks with `lstatSync` during uninstall, and avoid removing unowned real directories in `--symlink` mode.
-2.  **`src/schema.rs`:** Reject `..` path-traversal segments in `plugin.json` `logo`, and split `allowed-tools` on commas as well as whitespace.
-3.  **`src/export.rs`:** Expand `has_host_absolute_path` beyond `C:\Users` / `C:/Users` to cover `/Users/`, `/home/`, and other Windows drive letters.
-4.  **`templates/memory.mjs`:** Resolve `root/config.default.json` cleanly when `--root` is passed without `--config`, and avoid passing `--project <slug>` unconditionally when `search --scope personal` queries `engram`.
-
-### Phase 1 Feature Tasks (`odd/tasks/workflow-creator.md`)
-
-*   **`T4`:** `HostCapabilityPort` yield/resume `compile --step` loop, standalone CLI-worker fallback (`claude -p`, `codex exec`, `gemini -p`, `opencode run`), Nano Banana client, `src/eval.rs` Stage 0–2 funnel, and `agents/` single-criterion grader personas.
-*   **`T5`:** `127.0.0.1` `axum` Local Browser Review Studio (`src/review_ui.rs`, `src/review_ui.html`) with `Host` header check, per-run session token, iframe `sandbox`, and `canonicalize()` path-traversal rejection.
+*   Native engine MCP bridges for Unity, Unreal Engine, and Hytale as official servers mature.
+*   Optional stdio MCP facade over the existing CLI `--json` contract.
+*   Optional indexed telemetry store / empirical quantile ETA calibration if JSONL ever bottlenecks.
+*   Cross-machine encrypted personal memory sync layered over `engram sync`.
 
 ## Ready-to-Paste Agent Resume Prompt
 
 ```text
 Read docs/WORKSTATION_HANDOFF.md, odd/tasks/workflow-creator.md, docs/designs/workflow-creator.md, and rules/AGENTS.md.
 Run `gentle-ai codegraph init --cwd .` (if `.codegraph/` is missing) and `codegraph sync -q .`, then confirm host readiness with `cargo run -- doctor --json`.
-We are on branch feat/workflow-creator-phase0 with Phase 0 approved.
-Wait for my confirmation before starting Phase 1 (T4 and T5).
+Phases 0-3 (T1-T8) are complete. Ask how I want to proceed (creating/exporting a real workflow, opening a PR to main, or adding a post-v1 feature).
 Reply in plain, warm Rioplatense Spanish without heavy technical jargon, while keeping all code/docs/commits in neutral English with no Co-Authored-By.
 ```

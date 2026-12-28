@@ -26,7 +26,7 @@ Local-first, multi-host workflow compiler written in Rust (`workflow-creator`) t
 ## Quickstart
 
 ```bash
-git clone -b feat/workflow-creator-phase0 https://github.com/NastaFour/workflow-NS-creator.git
+git clone -b feat/workflow-creator-phase2-3 https://github.com/NastaFour/workflow-NS-creator.git
 cd workflow-NS-creator
 
 # Optional: initialize the local CodeGraph index (machine-specific, gitignored)
@@ -36,11 +36,14 @@ codegraph sync -q .
 # Build and verify
 cargo build --release --locked
 cargo test --all-targets
-node --test tests/node/memory_kernel.test.mjs tests/node/verify_floors.test.mjs tests/node/installer.test.mjs
+node --test tests/node/memory_kernel.test.mjs tests/node/verify_floors.test.mjs tests/node/installer.test.mjs tests/node/roblox_floors.test.mjs
 
-# Inspect host readiness, scaffold a spec, and export a standalone bundle
+# Inspect host readiness, scaffold a spec, compile step-by-step, preview, review, and export
 ./target/release/workflow-creator doctor --json
 ./target/release/workflow-creator init --slug demo-flow --pack web-localhost --out ./demo.spec.json --json
+./target/release/workflow-creator compile --spec ./demo.spec.json --run-id demo --step --json
+./target/release/workflow-creator preview --spec ./demo.spec.json --run-id demo --json
+./target/release/workflow-creator review --run-id demo --pack web-localhost --headless --json
 ./target/release/workflow-creator export --spec ./demo.spec.json --run-id demo --target ../exported-workflows --force --json
 ```
 
