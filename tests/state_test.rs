@@ -226,3 +226,55 @@ fn disjoint_path_check_rejects_non_existent_parent_traversal(
     ));
     Ok(())
 }
+
+#[test]
+fn disjoint_path_check_rejects_symlink_parent_traversal() -> Result<(), Box<dyn std::error::Error>>
+{
+    use workflow_creator::state::StateError;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let real_sub = root.join("real").join("sub");
+    let real_out = root.join("real").join("out");
+    fs::create_dir_all(&real_sub)?;
+    fs::create_dir_all(&real_out)?;
+    fs::write(real_out.join("file.txt"), "data")?;
+
+    let link = root.join("link");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&real_sub, &link)?;
+    }
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real_sub)
+            .output()?;
+        if !out.status.success() {
+            return Err(format!(
+                "failed to create directory junction: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .into());
+        }
+    }
+
+    let via_link_to_out = link.join("..").join("out");
+    let via_link_to_nested = via_link_to_out.join("new_sub");
+
+    assert!(matches!(
+        snapshot_iteration(&via_link_to_out, "run-sym", 1, &real_out),
+        Err(StateError::OverlappingPaths(_))
+    ));
+    assert!(matches!(
+        snapshot_iteration(&via_link_to_nested, "run-sym", 1, &real_out),
+        Err(StateError::OverlappingPaths(_))
+    ));
+    assert!(matches!(
+        rollback_to_iteration(&real_out, "run-sym", 1, &via_link_to_out),
+        Err(StateError::OverlappingPaths(_))
+    ));
+    Ok(())
+}

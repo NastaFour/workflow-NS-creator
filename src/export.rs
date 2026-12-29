@@ -2,6 +2,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -464,28 +465,163 @@ fn commit_staged_dir(staging: &Path, dest: &Path, force: bool) -> Result<(), Exp
 }
 
 const EXTERNAL_SCANNER_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_SCANNER_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_pipe_capped(mut pipe: impl Read, max_bytes: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(buf.len());
+                if remaining > 0 {
+                    let take = n.min(remaining);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
+#[cfg(unix)]
+fn terminate_process_group(pid: u32) {
+    if pid > 0 && pid <= i32::MAX as u32 {
+        // SAFETY: `cmd.process_group(0)` placed the child in its own process group with pgid == pid.
+        unsafe {
+            let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(windows)]
+struct Win32JobGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl Win32JobGuard {
+    fn assign_child(child: &std::process::Child) -> Option<Self> {
+        use std::mem::size_of;
+        use std::os::windows::io::AsRawHandle;
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        // SAFETY: Standard Win32 Job Object setup with zeroed struct and validated handles.
+        unsafe {
+            let job = CreateJobObjectW(null(), null_mut());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set_ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if set_ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            let proc_handle = child.as_raw_handle() as HANDLE;
+            if AssignProcessToJobObject(job, proc_handle) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self { handle: job })
+        }
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` is a valid Job Object owned exclusively by this guard.
+            unsafe {
+                let _ = TerminateJobObject(self.handle, 1);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Win32JobGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` was returned by CreateJobObjectW and is closed exactly once here.
+            unsafe {
+                let _ = TerminateJobObject(self.handle, 1);
+                CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+fn format_timeout(timeout: Duration) -> String {
+    if timeout.as_secs() > 0 {
+        format!("command timed out after {}s", timeout.as_secs())
+    } else {
+        format!("command timed out after {}ms", timeout.as_millis())
+    }
+}
 
 fn run_command_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|err| err.to_string())?;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
-    let stdout_handle = child.stdout.take().map(|mut pipe| {
+    let mut child = cmd.spawn().map_err(|err| err.to_string())?;
+    #[cfg(windows)]
+    let job = Win32JobGuard::assign_child(&child);
+
+    let terminate_tree = |c: &mut std::process::Child| {
+        #[cfg(windows)]
+        if let Some(ref j) = job {
+            j.terminate();
+        }
+        #[cfg(unix)]
+        terminate_process_group(c.id());
+        let _ = c.kill();
+        let _ = c.wait();
+    };
+
+    let (stdout_tx, stdout_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    if let Some(pipe) = child.stdout.take() {
         thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
+            let _ = stdout_tx.send(read_pipe_capped(pipe, MAX_SCANNER_OUTPUT_BYTES));
+        });
+    } else {
+        let _ = stdout_tx.send(Vec::new());
+    }
+
+    let (stderr_tx, stderr_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    if let Some(pipe) = child.stderr.take() {
         thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    });
+            let _ = stderr_tx.send(read_pipe_capped(pipe, MAX_SCANNER_OUTPUT_BYTES));
+        });
+    } else {
+        let _ = stderr_tx.send(Vec::new());
+    }
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -494,39 +630,46 @@ fn run_command_with_timeout(
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(h) = stdout_handle {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stderr_handle {
-                        let _ = h.join();
-                    }
-                    return Err(format!("command timed out after {}s", timeout.as_secs()));
+                    terminate_tree(&mut child);
+                    let drain_deadline = Instant::now() + Duration::from_millis(100);
+                    let _ = stdout_rx
+                        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
+                    let _ = stderr_rx
+                        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
+                    return Err(format_timeout(timeout));
                 }
                 let remaining = deadline.saturating_duration_since(now);
                 thread::sleep(Duration::from_millis(25).min(remaining));
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(h) = stdout_handle {
-                    let _ = h.join();
-                }
-                if let Some(h) = stderr_handle {
-                    let _ = h.join();
-                }
+                terminate_tree(&mut child);
                 return Err(err.to_string());
             }
         }
     };
 
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let stream_deadline = Instant::now()
+        + deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(2));
+    let stdout =
+        match stdout_rx.recv_timeout(stream_deadline.saturating_duration_since(Instant::now())) {
+            Ok(bytes) => bytes,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                terminate_tree(&mut child);
+                return Err("command output streams did not close before timeout".to_string());
+            }
+        };
+    let stderr =
+        match stderr_rx.recv_timeout(stream_deadline.saturating_duration_since(Instant::now())) {
+            Ok(bytes) => bytes,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                terminate_tree(&mut child);
+                return Err("command output streams did not close before timeout".to_string());
+            }
+        };
 
     Ok(std::process::Output {
         status,
@@ -1095,6 +1238,41 @@ mod tests {
         );
         assert!(
             elapsed < Duration::from_secs(5),
+            "expected prompt termination after timeout, took {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn run_command_with_timeout_kills_grandchild_holding_stdio(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let real_doc = run_doctor();
+        if !real_doc.node.found {
+            return Ok(());
+        }
+        let node_exe = real_doc.node.path.as_deref().unwrap_or("node");
+        let mut cmd = Command::new(node_exe);
+        cmd.args([
+            "-e",
+            "require('child_process').spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 15000)'], {stdio:'inherit'}); setTimeout(()=>{}, 15000)",
+        ]);
+        let started = Instant::now();
+        let res = run_command_with_timeout(&mut cmd, Duration::from_millis(300));
+        let elapsed = started.elapsed();
+        let err = match res {
+            Ok(_) => return Err("expected timeout error for grandchild holding stdio".into()),
+            Err(msg) => msg,
+        };
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error message, got {err:?}"
+        );
+        assert!(
+            !err.contains("0s"),
+            "expected millisecond formatting for sub-second timeout, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
             "expected prompt termination after timeout, took {elapsed:?}"
         );
         Ok(())

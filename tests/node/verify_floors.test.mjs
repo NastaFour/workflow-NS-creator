@@ -199,7 +199,7 @@ test("JDC-01 R2: resolveConfinedTarget rejects . and ./ while allowing ..notes.t
     const dotNotes = join(workdir, "..notes.txt");
     writeFileSync(dotNotes, "valid filename starting with double dot");
 
-    for (const bad of [".", "./", ".\\", "sub/.."]) {
+    for (const bad of [".", "./", ".\\", "./.\\", "sub/.."]) {
       assert.throws(() => resolveConfinedTarget(workdir, bad), /invalid target/, `expected rejection for ${JSON.stringify(bad)}`);
       const res = evaluateCase({ id: "dot", kind: "file_exists", target: bad }, workdir);
       assert.equal(res.pass, false);

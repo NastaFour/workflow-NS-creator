@@ -581,12 +581,36 @@ fn decode_yaml_double_quoted(inner: &str) -> String {
             continue;
         }
         match chars.next() {
-            Some('"') => out.push('"'),
-            Some('\\') => out.push('\\'),
-            Some('/') => out.push('/'),
+            Some('0') => out.push('\0'),
+            Some('a') => out.push('\x07'),
+            Some('b') => out.push('\x08'),
             Some('t') => out.push('\t'),
             Some('n') => out.push('\n'),
+            Some('v') => out.push('\x0B'),
+            Some('f') => out.push('\x0C'),
             Some('r') => out.push('\r'),
+            Some('e') => out.push('\x1B'),
+            Some(' ') => out.push(' '),
+            Some('"') => out.push('"'),
+            Some('/') => out.push('/'),
+            Some('\\') => out.push('\\'),
+            Some('N') => out.push('\u{0085}'),
+            Some('_') => out.push('\u{00A0}'),
+            Some('L') => out.push('\u{2028}'),
+            Some('P') => out.push('\u{2029}'),
+            Some('\n') => {
+                while matches!(chars.peek(), Some(' ' | '\t')) {
+                    let _ = chars.next();
+                }
+            }
+            Some('\r') => {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                while matches!(chars.peek(), Some(' ' | '\t')) {
+                    let _ = chars.next();
+                }
+            }
             Some('x') => decode_yaml_hex_escape(&mut chars, 2, 'x', &mut out),
             Some('u') => decode_yaml_hex_escape(&mut chars, 4, 'u', &mut out),
             Some('U') => decode_yaml_hex_escape(&mut chars, 8, 'U', &mut out),
@@ -714,18 +738,60 @@ fn split_tool_tokens_plain(raw: &str, tokens: &mut Vec<String>) {
     }
 }
 
-fn flush_allowed_tool_segment(cur: &mut String, tokens: &mut Vec<String>) {
+fn has_unclosed_yaml_quote(s: &str) -> bool {
+    let mut in_quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match in_quote {
+            Some('"') => {
+                if ch == '\\' {
+                    let _ = chars.next();
+                } else if ch == '"' {
+                    in_quote = None;
+                }
+            }
+            Some('\'') => {
+                if ch == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        let _ = chars.next();
+                    } else {
+                        in_quote = None;
+                    }
+                }
+            }
+            Some(_) => {
+                in_quote = None;
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    in_quote = Some(ch);
+                }
+            }
+        }
+    }
+    in_quote.is_some()
+}
+
+fn flush_allowed_tool_segment(cur: &mut String, tokens: &mut Vec<String>, depth: usize) {
     let trimmed = cur.trim();
     if !trimmed.is_empty() {
         let decoded = unquote_yaml_scalar(trimmed);
         if !decoded.trim().is_empty() {
-            split_tool_tokens_plain(&decoded, tokens);
+            if decoded != trimmed && depth < 4 {
+                tokens.extend(parse_allowed_tool_tokens_depth(&decoded, depth + 1));
+            } else {
+                split_tool_tokens_plain(&decoded, tokens);
+            }
         }
     }
     cur.clear();
 }
 
 fn parse_allowed_tool_tokens(raw: &str) -> Vec<String> {
+    parse_allowed_tool_tokens_depth(raw, 0)
+}
+
+fn parse_allowed_tool_tokens_depth(raw: &str, depth: usize) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_quote: Option<char> = None;
@@ -774,24 +840,24 @@ fn parse_allowed_tool_tokens(raw: &str) -> Vec<String> {
                     cur.push(ch);
                 }
                 '[' | ']' | ',' if paren_depth == 0 => {
-                    flush_allowed_tool_segment(&mut cur, &mut tokens);
+                    flush_allowed_tool_segment(&mut cur, &mut tokens, depth);
                 }
                 c if c.is_whitespace() && paren_depth == 0 => {
-                    flush_allowed_tool_segment(&mut cur, &mut tokens);
+                    flush_allowed_tool_segment(&mut cur, &mut tokens, depth);
                 }
                 c => cur.push(c),
             },
         }
     }
 
-    flush_allowed_tool_segment(&mut cur, &mut tokens);
+    flush_allowed_tool_segment(&mut cur, &mut tokens, depth);
     tokens
 }
 
 fn is_forbidden_bash_tool(tok: &str) -> bool {
     let normalized: String = tok
         .chars()
-        .filter(|c| !c.is_whitespace())
+        .filter(|c| !c.is_whitespace() && !c.is_control())
         .flat_map(char::to_lowercase)
         .collect();
     matches!(
@@ -827,6 +893,13 @@ pub fn validate_skill_frontmatter(content: &str, expected_slug: &str) -> Result<
         let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
 
         if in_allowed_tools_block {
+            if let Some(last) = allowed_tools_parts.last_mut() {
+                if has_unclosed_yaml_quote(last) {
+                    last.push('\n');
+                    last.push_str(line);
+                    continue;
+                }
+            }
             if line_trimmed.is_empty() || line_trimmed.starts_with('#') {
                 continue;
             }
@@ -840,7 +913,12 @@ pub fn validate_skill_frontmatter(content: &str, expected_slug: &str) -> Result<
                 continue;
             }
             if indent > block_key_indent {
-                allowed_tools_parts.push(line_trimmed.to_string());
+                if let Some(last) = allowed_tools_parts.last_mut() {
+                    last.push('\n');
+                    last.push_str(line);
+                } else {
+                    allowed_tools_parts.push(line_trimmed.to_string());
+                }
                 continue;
             }
             in_allowed_tools_block = false;

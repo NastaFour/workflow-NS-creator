@@ -228,3 +228,41 @@ fn skill_frontmatter_rejects_column_zero_quoted_keys_escapes_and_multi_token_quo
         );
     }
 }
+
+#[test]
+fn skill_frontmatter_rejects_yaml12_escapes_multiline_scalars_and_double_wrapped_quotes() {
+    for bad_tools in [
+        // YAML 1.2 whitespace / control escapes
+        "allowed-tools: \"Bash\\ (*)\"",
+        "allowed-tools: \"Bash(\\ *)\"",
+        "allowed-tools: \"Bash(\\v*)\"",
+        "allowed-tools: \"Bash(\\f*)\"",
+        "allowed-tools: \"Bash(\\_*)\"",
+        "allowed-tools: \"Bash(\\N*)\"",
+        "allowed-tools: \"Bash(\\L*)\"",
+        "allowed-tools: \"Bash(\\P*)\"",
+        "allowed-tools: \"Bash\\0\"",
+        // Multi-line quoted scalars & escaped line folds
+        "allowed-tools: \"Read\n  Bash\"",
+        "allowed-tools: 'Read\n  Bash'",
+        "allowed-tools:\n- \"Read\n  Bash\"",
+        "allowed-tools: \"Ba\\\n  sh\"",
+        // Double-wrapped multi-token quotes
+        "allowed-tools: \"\\\"Read, Bash(*)\\\"\"",
+        "allowed-tools: \"'Read, Bash(*)'\"",
+        "allowed-tools: \"\\\"Bash Read\\\"\"",
+    ] {
+        let fm = format!("---\nname: demo-flow\ndescription: \"Ok\"\n{bad_tools}\n---\n");
+        assert!(
+            validate_skill_frontmatter(&fm, "demo-flow").is_err(),
+            "expected error for `{bad_tools}`"
+        );
+    }
+
+    let valid_multiline =
+        "---\nname: demo-flow\ndescription: \"Ok\"\nallowed-tools: \"Read\n  Glob\"\n---\n";
+    assert!(
+        validate_skill_frontmatter(valid_multiline, "demo-flow").is_ok(),
+        "expected valid multiline read-only scalar to pass"
+    );
+}

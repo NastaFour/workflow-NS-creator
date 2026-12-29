@@ -56,6 +56,10 @@ export function resolveConfinedTarget(workdir, target) {
   if (target.split(/[/\\]+/).includes("..")) {
     throw new Error(`invalid target: path traversal rejected (${target})`);
   }
+  const parts = target.split(/[/\\]+/).filter((p) => p.length > 0 && p !== ".");
+  if (parts.length === 0) {
+    throw new Error(`invalid target path (escapes workdir): ${target}`);
+  }
   const resolvedWorkdir = resolve(workdir);
   const candidate = resolve(resolvedWorkdir, target);
   const rel = relative(resolvedWorkdir, candidate);
