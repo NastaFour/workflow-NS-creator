@@ -300,3 +300,101 @@ test("JDC-04: mode=skill copy install includes evals/ and plugin.json without mu
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test("JDC-02 R2: hash-verified re-install preserves user-modified owned files and updates unmodified ones", () => {
+  const { base, bundleRoot, targetDir } = makeSampleBundle();
+  const skillDir = join(bundleRoot, "skills", "sample-flow");
+  writeFileSync(join(skillDir, "config.default.json"), JSON.stringify({ floor: 1 }));
+  try {
+    installBundle({ bundleRoot, target: targetDir });
+    const destSkill = join(targetDir, "sample-flow", "skills", "sample-flow", "SKILL.md");
+    const destConfig = join(targetDir, "sample-flow", "skills", "sample-flow", "config.default.json");
+
+    // Unmodified owned file updates cleanly when source changes.
+    writeFileSync(join(skillDir, "SKILL.md"), "---\nname: sample-flow\ndescription: v2\n---\n");
+    installBundle({ bundleRoot, target: targetDir });
+    assert.ok(readFileSync(destSkill, "utf8").includes("description: v2"));
+
+    // User-modified owned file must be refused on re-install.
+    writeFileSync(destConfig, JSON.stringify({ floor: 99, custom: true }));
+    assert.throws(
+      () => installBundle({ bundleRoot, target: targetDir }),
+      /Refusing to overwrite user-modified file/,
+    );
+    assert.equal(JSON.parse(readFileSync(destConfig, "utf8")).custom, true);
+
+    // User-modified SKILL.md must also be refused on re-install.
+    writeFileSync(destConfig, JSON.stringify({ floor: 1 }));
+    writeFileSync(destSkill, "# user customized skill\n");
+    assert.throws(
+      () => installBundle({ bundleRoot, target: targetDir }),
+      /Refusing to overwrite user-modified file/,
+    );
+    assert.equal(readFileSync(destSkill, "utf8"), "# user customized skill\n");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("JDC-02 R2: copy mode refuses to traverse an intermediate symlinked subdirectory inside destDir", () => {
+  const { base, bundleRoot, targetDir } = makeSampleBundle();
+  const outsideDir = join(base, "outside");
+  mkdirSync(outsideDir, { recursive: true });
+  try {
+    const destSkillsParent = join(targetDir, "sample-flow", "skills");
+    mkdirSync(destSkillsParent, { recursive: true });
+    const intermediateLink = join(destSkillsParent, "sample-flow");
+    let linked = false;
+    try {
+      symlinkSync(outsideDir, intermediateLink, platform() === "win32" ? "junction" : "dir");
+      linked = true;
+    } catch {
+      // Skip if host disallows creating junction/symlink.
+    }
+    if (linked) {
+      assert.throws(
+        () => installBundle({ bundleRoot, target: targetDir, symlink: false }),
+        /Refusing to traverse symlinked directory/,
+      );
+      assert.equal(existsSync(join(outsideDir, "SKILL.md")), false);
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("JDC-04 R2: mode=skill copy install copies memory/ and records its entries in receipt", () => {
+  const base = mkdtempSync(join(tmpdir(), "wc-inst-mem-"));
+  const bundleRoot = join(base, "bundle");
+  const skillDir = join(bundleRoot, "skills", "skill-mem");
+  const targetDir = join(base, "target");
+  mkdirSync(skillDir, { recursive: true });
+  mkdirSync(join(bundleRoot, "memory"), { recursive: true });
+  mkdirSync(join(bundleRoot, "evals"), { recursive: true });
+  mkdirSync(targetDir, { recursive: true });
+  writeFileSync(join(bundleRoot, "plugin.json"), JSON.stringify({ name: "skill-mem", version: "1.0.0" }));
+  writeFileSync(join(bundleRoot, "evals", "evals.json"), JSON.stringify({ schema_version: "1.0", cases: [] }));
+  writeFileSync(join(bundleRoot, "memory", "README.md"), "# Memory schema\n");
+  writeFileSync(join(skillDir, "SKILL.md"), "---\nname: skill-mem\ndescription: demo\n---\n");
+  try {
+    const copyRes = installBundle({
+      bundleRoot,
+      target: targetDir,
+      tools: ["claude-code"],
+      symlink: false,
+    });
+    const dest = join(targetDir, ".claude", "skills", "skill-mem");
+    const destMemFile = join(dest, "memory", "README.md");
+    assert.ok(existsSync(destMemFile));
+    assert.equal(readFileSync(destMemFile, "utf8"), "# Memory schema\n");
+
+    const receipt = JSON.parse(readFileSync(copyRes.receiptPath, "utf8"));
+    assert.ok(receipt.entries.some((e) => e.path === destMemFile && e.kind === "file" && typeof e.sha256 === "string"));
+
+    const removed = uninstallBundle({ target: targetDir, slug: "skill-mem" });
+    assert.equal(removed.retained.length, 0);
+    assert.equal(existsSync(destMemFile), false);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});

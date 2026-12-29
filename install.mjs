@@ -23,7 +23,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, platform } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const RECEIPT_FILENAME = ".install-receipt.json";
@@ -228,10 +228,47 @@ function isAllowedUninstallPath(entryPath, allowedRoots) {
   });
 }
 
-function prepareCopyDestDir(destDir, ownedPaths) {
+function assertNoSymlinkAncestors(rootDir, targetPath) {
+  const resolvedRoot = resolve(rootDir);
+  const resolvedTarget = resolve(targetPath);
+  const rel = relative(resolvedRoot, resolvedTarget);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error(`Refusing to write outside destination root: ${targetPath}`);
+  }
+  const rootStat = lstatOrNull(resolvedRoot);
+  if (rootStat && rootStat.isSymbolicLink()) {
+    throw new Error(`Refusing to traverse symlinked directory: ${resolvedRoot}`);
+  }
+  const parentRel = relative(resolvedRoot, dirname(resolvedTarget));
+  if (parentRel && parentRel !== ".") {
+    let cur = resolvedRoot;
+    for (const part of parentRel.split(sep).filter(Boolean)) {
+      cur = join(cur, part);
+      const st = lstatOrNull(cur);
+      if (st && st.isSymbolicLink()) {
+        throw new Error(`Refusing to traverse symlinked directory: ${cur}`);
+      }
+    }
+  }
+}
+
+function mergeOwnedHashes(baseMap, entries) {
+  const merged = new Map(baseMap);
+  for (const entry of entries) {
+    if (entry.kind === "file") {
+      merged.set(resolve(entry.path), entry.sha256);
+    }
+  }
+  return merged;
+}
+
+function prepareCopyDestDir(destDir, ownedPaths, rootDir = destDir) {
+  if (resolve(rootDir) !== resolve(destDir)) {
+    assertNoSymlinkAncestors(rootDir, destDir);
+  }
   const existing = lstatOrNull(destDir);
   if (existing && existing.isSymbolicLink()) {
-    if (ownedPaths.has(destDir)) {
+    if (ownedPaths.has(resolve(destDir))) {
       rmSync(destDir, { recursive: true, force: true });
     } else {
       throw new Error(`Refusing to overwrite unowned symlink: ${destDir}`);
@@ -239,25 +276,39 @@ function prepareCopyDestDir(destDir, ownedPaths) {
   }
 }
 
-function safeCopyFile(src, dest, ownedEntries, ownedPaths) {
-  const existing = lstatOrNull(dest);
+function safeCopyFile(src, dest, rootDir, ownedEntries, ownedHashByPath) {
+  assertNoSymlinkAncestors(rootDir, dest);
+  const resolvedDest = resolve(dest);
+  const existing = lstatOrNull(resolvedDest);
   if (existing) {
     if (existing.isSymbolicLink()) {
       throw new Error(`Refusing to overwrite symlink: ${dest}`);
     }
-    if (existing.isFile() && !ownedPaths.has(dest)) {
-      throw new Error(`Refusing to overwrite unowned file: ${dest}`);
-    }
     if (!existing.isFile()) {
       throw new Error(`Refusing to overwrite non-file entry: ${dest}`);
     }
+    if (!ownedHashByPath.has(resolvedDest)) {
+      throw new Error(`Refusing to overwrite unowned file: ${dest}`);
+    }
+    const recordedHash = ownedHashByPath.get(resolvedDest);
+    const currentHash = sha256File(resolvedDest);
+    if (currentHash !== recordedHash && currentHash !== sha256File(src)) {
+      throw new Error(`Refusing to overwrite user-modified file: ${dest}`);
+    }
   }
-  mkdirSync(dirname(dest), { recursive: true });
-  copyFileSync(src, dest);
-  ownedEntries.push({ path: dest, kind: "file", sha256: sha256File(dest) });
+  const parentDir = dirname(resolvedDest);
+  mkdirSync(parentDir, { recursive: true });
+  const realRoot = realpathSync(resolve(rootDir));
+  const realParent = realpathSync(parentDir);
+  const realRel = relative(realRoot, realParent);
+  if (realRel === ".." || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) {
+    throw new Error(`Refusing to write through directory escaping root: ${dest}`);
+  }
+  copyFileSync(src, resolvedDest);
+  ownedEntries.push({ path: resolvedDest, kind: "file", sha256: sha256File(resolvedDest) });
 }
 
-function linkOrCopyDir(srcDir, destDir, useSymlink, dryRun, ownedEntries, ownedPaths = new Set()) {
+function linkOrCopyDir(srcDir, destDir, useSymlink, dryRun, ownedEntries, ownedPaths = new Set(), ownedHashByPath = new Map(), rootDir = destDir) {
   if (useSymlink) {
     if (dryRun) {
       return { strategy: "dry-run-symlink", files: 0 };
@@ -267,7 +318,7 @@ function linkOrCopyDir(srcDir, destDir, useSymlink, dryRun, ownedEntries, ownedP
     if (existing) {
       if (existing.isSymbolicLink()) {
         rmSync(destDir, { recursive: true, force: true });
-      } else if (ownedPaths.has(destDir)) {
+      } else if (ownedPaths.has(resolve(destDir))) {
         rmSync(destDir, { recursive: true, force: true });
       } else {
         throw new Error(`Refusing to overwrite unowned directory: ${destDir}`);
@@ -275,7 +326,7 @@ function linkOrCopyDir(srcDir, destDir, useSymlink, dryRun, ownedEntries, ownedP
     }
     try {
       symlinkSync(srcDir, destDir, isWindows ? "junction" : "dir");
-      ownedEntries.push({ path: destDir, kind: "link", sha256: null });
+      ownedEntries.push({ path: resolve(destDir), kind: "link", sha256: null });
       return { strategy: isWindows ? "junction" : "symlink", files: 1 };
     } catch {
       // Fallback to recursive copy on EPERM or unsupported filesystems.
@@ -286,30 +337,38 @@ function linkOrCopyDir(srcDir, destDir, useSymlink, dryRun, ownedEntries, ownedP
   if (dryRun) {
     return { strategy: "dry-run-copy", files: files.length };
   }
-  prepareCopyDestDir(destDir, ownedPaths);
+  prepareCopyDestDir(destDir, ownedPaths, rootDir);
   for (const f of files) {
     const dest = join(destDir, f.rel);
-    safeCopyFile(f.full, dest, ownedEntries, ownedPaths);
+    safeCopyFile(f.full, dest, rootDir, ownedEntries, ownedHashByPath);
   }
   return { strategy: useSymlink ? "copy-fallback" : "copy", files: files.length };
 }
 
-function installSkillDir(bundleRoot, skillSrc, dest, useSymlink, dryRun, ownedEntries, ownedPaths) {
-  const res = linkOrCopyDir(skillSrc, dest, useSymlink, dryRun, ownedEntries, ownedPaths);
+function installSkillDir(bundleRoot, skillSrc, dest, useSymlink, dryRun, ownedEntries, ownedPaths, ownedHashByPath) {
+  const res = linkOrCopyDir(skillSrc, dest, useSymlink, dryRun, ownedEntries, ownedPaths, ownedHashByPath, dest);
   if (res.strategy === "copy" || res.strategy === "copy-fallback" || res.strategy === "dry-run-copy") {
     let extraFiles = 0;
-    const skillOwnedPaths = new Set([...ownedPaths, ...ownedEntries.map((e) => e.path)]);
     const evalsSrc = join(bundleRoot, "evals");
     if (existsSync(evalsSrc) && lstatOrNull(evalsSrc)?.isDirectory()) {
-      const evalsRes = linkOrCopyDir(evalsSrc, join(dest, "evals"), false, dryRun, ownedEntries, skillOwnedPaths);
+      const evalsOwnedPaths = new Set([...ownedPaths, ...ownedEntries.map((e) => resolve(e.path))]);
+      const evalsOwnedHashes = mergeOwnedHashes(ownedHashByPath, ownedEntries);
+      const evalsRes = linkOrCopyDir(evalsSrc, join(dest, "evals"), false, dryRun, ownedEntries, evalsOwnedPaths, evalsOwnedHashes, dest);
       extraFiles += evalsRes.files;
+    }
+    const memorySrc = join(bundleRoot, "memory");
+    if (existsSync(memorySrc) && lstatOrNull(memorySrc)?.isDirectory()) {
+      const memOwnedPaths = new Set([...ownedPaths, ...ownedEntries.map((e) => resolve(e.path))]);
+      const memOwnedHashes = mergeOwnedHashes(ownedHashByPath, ownedEntries);
+      const memRes = linkOrCopyDir(memorySrc, join(dest, "memory"), false, dryRun, ownedEntries, memOwnedPaths, memOwnedHashes, dest);
+      extraFiles += memRes.files;
     }
     const pluginSrc = join(bundleRoot, "plugin.json");
     if (existsSync(pluginSrc) && lstatOrNull(pluginSrc)?.isFile()) {
       extraFiles += 1;
       if (!dryRun) {
-        const refreshedOwned = new Set([...skillOwnedPaths, ...ownedEntries.map((e) => e.path)]);
-        safeCopyFile(pluginSrc, join(dest, "plugin.json"), ownedEntries, refreshedOwned);
+        const pluginOwnedHashes = mergeOwnedHashes(ownedHashByPath, ownedEntries);
+        safeCopyFile(pluginSrc, join(dest, "plugin.json"), dest, ownedEntries, pluginOwnedHashes);
       }
     }
     return { ...res, files: res.files + extraFiles };
@@ -317,9 +376,9 @@ function installSkillDir(bundleRoot, skillSrc, dest, useSymlink, dryRun, ownedEn
   return res;
 }
 
-function copyBundleEntries(bundleRoot, destDir, useSymlink, dryRun, ownedEntries, ownedPaths = new Set()) {
+function copyBundleEntries(bundleRoot, destDir, useSymlink, dryRun, ownedEntries, ownedPaths = new Set(), ownedHashByPath = new Map()) {
   if (useSymlink) {
-    return linkOrCopyDir(bundleRoot, destDir, true, dryRun, ownedEntries, ownedPaths);
+    return linkOrCopyDir(bundleRoot, destDir, true, dryRun, ownedEntries, ownedPaths, ownedHashByPath, destDir);
   }
   if (!dryRun) {
     prepareCopyDestDir(destDir, ownedPaths);
@@ -331,12 +390,12 @@ function copyBundleEntries(bundleRoot, destDir, useSymlink, dryRun, ownedEntries
     if (!existsSync(src)) continue;
     const st = lstatSync(src);
     if (st.isDirectory()) {
-      const res = linkOrCopyDir(src, join(destDir, name), false, dryRun, ownedEntries, ownedPaths);
+      const res = linkOrCopyDir(src, join(destDir, name), false, dryRun, ownedEntries, ownedPaths, ownedHashByPath, destDir);
       count += res.files;
     } else if (st.isFile()) {
       count += 1;
       if (!dryRun) {
-        safeCopyFile(src, join(destDir, name), ownedEntries, ownedPaths);
+        safeCopyFile(src, join(destDir, name), destDir, ownedEntries, ownedHashByPath);
       }
     }
   }
@@ -355,13 +414,18 @@ export function installBundle(options = {}) {
   const receiptRoot = target ?? join(home, ".workflow-creator");
   const receiptPath = receiptFilePath(receiptRoot, slug);
   const existingReceipt = loadReceipt(receiptPath);
-  const ownedPaths = new Set(existingReceipt.entries.map((e) => e.path));
+  const ownedPaths = new Set(existingReceipt.entries.map((e) => resolve(e.path)));
+  const ownedHashByPath = new Map(
+    existingReceipt.entries
+      .filter((e) => e.kind === "file")
+      .map((e) => [resolve(e.path), e.sha256]),
+  );
   const ownedEntries = [];
   const results = [];
 
   if (target && !toolFilter) {
     const dest = join(target, slug);
-    const res = copyBundleEntries(bundleRoot, dest, useSymlink, dryRun, ownedEntries, ownedPaths);
+    const res = copyBundleEntries(bundleRoot, dest, useSymlink, dryRun, ownedEntries, ownedPaths, ownedHashByPath);
     results.push({ tool: "target", dest, ...res });
   } else {
     const selected = AGENT_TARGETS.filter((t) =>
@@ -375,10 +439,10 @@ export function installBundle(options = {}) {
       seen.add(dest);
       const res =
         agent.mode === "plugin"
-          ? copyBundleEntries(bundleRoot, dest, useSymlink, dryRun, ownedEntries, ownedPaths)
+          ? copyBundleEntries(bundleRoot, dest, useSymlink, dryRun, ownedEntries, ownedPaths, ownedHashByPath)
           : existsSync(skillSrc)
-            ? installSkillDir(bundleRoot, skillSrc, dest, useSymlink, dryRun, ownedEntries, ownedPaths)
-            : copyBundleEntries(bundleRoot, dest, useSymlink, dryRun, ownedEntries, ownedPaths);
+            ? installSkillDir(bundleRoot, skillSrc, dest, useSymlink, dryRun, ownedEntries, ownedPaths, ownedHashByPath)
+            : copyBundleEntries(bundleRoot, dest, useSymlink, dryRun, ownedEntries, ownedPaths, ownedHashByPath);
       results.push({ tool: agent.id, dest, ...res });
     }
   }

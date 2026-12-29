@@ -159,3 +159,57 @@ test("JDC-04: verify-floors CLI prefers skillDir evals/evals.json over bundleRoo
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test("JDC-04 R2: skill-mode verify-floors without --workdir evaluates relative to skillDir", () => {
+  const base = mkdtempSync(join(tmpdir(), "wc-floors-skill-default-"));
+  const sharedHostRoot = join(base, "host-config");
+  const skillDir = join(sharedHostRoot, "skills", "my-skill");
+  const kernelDir = join(skillDir, "scripts", "_kernel");
+  mkdirSync(kernelDir, { recursive: true });
+  mkdirSync(join(skillDir, "evals"), { recursive: true });
+  try {
+    copyFileSync(resolve("templates/verify-floors.mjs"), join(kernelDir, "verify-floors.mjs"));
+    // Marker exists ONLY in skillDir, not in sharedHostRoot (../..).
+    writeFileSync(join(skillDir, "marker-only-in-skill.txt"), "ok");
+    writeFileSync(
+      join(skillDir, "evals", "evals.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        cases: [{ id: "skill-rel", kind: "file_exists", target: "marker-only-in-skill.txt" }],
+      }),
+    );
+
+    const run = spawnSync(
+      process.execPath,
+      [join(kernelDir, "verify-floors.mjs"), "--json"],
+      { encoding: "utf8", cwd: base },
+    );
+    assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+    const parsed = JSON.parse(run.stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.results[0].id, "skill-rel");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("JDC-01 R2: resolveConfinedTarget rejects . and ./ while allowing ..notes.txt", () => {
+  const workdir = mkdtempSync(join(tmpdir(), "wc-floors-dotdot-"));
+  try {
+    const dotNotes = join(workdir, "..notes.txt");
+    writeFileSync(dotNotes, "valid filename starting with double dot");
+
+    for (const bad of [".", "./", ".\\", "sub/.."]) {
+      assert.throws(() => resolveConfinedTarget(workdir, bad), /invalid target/, `expected rejection for ${JSON.stringify(bad)}`);
+      const res = evaluateCase({ id: "dot", kind: "file_exists", target: bad }, workdir);
+      assert.equal(res.pass, false);
+    }
+
+    const resolved = resolveConfinedTarget(workdir, "..notes.txt");
+    assert.equal(resolved, dotNotes);
+    const ok = evaluateCase({ id: "dotnotes", kind: "file_exists", target: "..notes.txt" }, workdir);
+    assert.equal(ok.pass, true);
+  } finally {
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});

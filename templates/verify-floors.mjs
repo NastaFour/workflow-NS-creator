@@ -11,7 +11,7 @@
 
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 function findDefaults() {
@@ -20,9 +20,16 @@ function findDefaults() {
   const bundleRoot = resolve(skillDir, "..", "..");
   const skillEvals = join(skillDir, "evals", "evals.json");
   const bundleEvals = join(bundleRoot, "evals", "evals.json");
+  if (existsSync(skillEvals)) {
+    return {
+      bundleRoot: skillDir,
+      evalsPath: skillEvals,
+      configPath: join(skillDir, "config.default.json"),
+    };
+  }
   return {
     bundleRoot,
-    evalsPath: existsSync(skillEvals) ? skillEvals : bundleEvals,
+    evalsPath: bundleEvals,
     configPath: join(skillDir, "config.default.json"),
   };
 }
@@ -52,14 +59,14 @@ export function resolveConfinedTarget(workdir, target) {
   const resolvedWorkdir = resolve(workdir);
   const candidate = resolve(resolvedWorkdir, target);
   const rel = relative(resolvedWorkdir, candidate);
-  if (rel.startsWith("..") || isAbsolute(rel)) {
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new Error(`invalid target: escapes workdir (${target})`);
   }
   if (existsSync(candidate) && existsSync(resolvedWorkdir)) {
     const realWorkdir = realpathSync(resolvedWorkdir);
     const realCandidate = realpathSync(candidate);
     const realRel = relative(realWorkdir, realCandidate);
-    if (realRel.startsWith("..") || isAbsolute(realRel)) {
+    if (!realRel || realRel === ".." || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) {
       throw new Error(`invalid target: symlink escapes workdir (${target})`);
     }
   }
