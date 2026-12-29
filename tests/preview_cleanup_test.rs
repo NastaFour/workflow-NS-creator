@@ -161,6 +161,93 @@ fn advisory_mutex_concurrent_threads_allow_exactly_one_winner(
 }
 
 #[test]
+fn advisory_mutex_concurrent_stale_lock_eviction_allows_exactly_one_winner(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let locks_dir = temp.path().join("WorkflowCreator").join("locks");
+    fs::create_dir_all(&locks_dir)?;
+    let lock_file = locks_dir.join("stale-race-mutex.lock.json");
+    fs::write(
+        &lock_file,
+        serde_json::json!({
+            "mutex_name": "stale-race-mutex",
+            "run_id": "preexisting-stale-run",
+            "nonce": "00112233445566778899aabbccddeeff",
+            "pid": 999999,
+            "process_creation_time": "0",
+            "acquired_at_ms": now_ms(),
+            "ttl_ms": 60000
+        })
+        .to_string(),
+    )?;
+
+    let root = Arc::new(temp.path().to_path_buf());
+    let thread_count = 8usize;
+    let barrier = Arc::new(Barrier::new(thread_count));
+    let mut handles = Vec::with_capacity(thread_count);
+
+    for idx in 0..thread_count {
+        let root = Arc::clone(&root);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let run_id = format!("stale-race-run-{idx}");
+            match AdvisoryMutex::acquire(&root, "stale-race-mutex", &run_id, 60) {
+                Ok(guard) => {
+                    std::thread::sleep(Duration::from_millis(80));
+                    let lock_path = root
+                        .join("WorkflowCreator")
+                        .join("locks")
+                        .join("stale-race-mutex.lock.json");
+                    let raw = fs::read_to_string(&lock_path).ok();
+                    let parsed: Option<serde_json::Value> =
+                        raw.and_then(|s| serde_json::from_str(&s).ok());
+                    let still_owner = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("run_id"))
+                        .and_then(|v| v.as_str())
+                        == Some(run_id.as_str());
+                    guard.release();
+                    if still_owner {
+                        "won"
+                    } else {
+                        "lost_ownership"
+                    }
+                }
+                Err(PreviewError::MutexBusy { .. }) => "busy",
+                Err(_) => "other_error",
+            }
+        }));
+    }
+
+    let mut winners = 0usize;
+    let mut busy = 0usize;
+    let mut unexpected = Vec::new();
+    for handle in handles {
+        match handle.join().map_err(|_| "worker thread panicked")? {
+            "won" => winners += 1,
+            "busy" => busy += 1,
+            other => unexpected.push(other),
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "unexpected thread outcomes: {unexpected:?}"
+    );
+    assert_eq!(
+        winners, 1,
+        "expected exactly 1 winner reclaiming stale lock"
+    );
+    assert_eq!(
+        busy,
+        thread_count - 1,
+        "expected all other {} threads to observe MutexBusy",
+        thread_count - 1
+    );
+    Ok(())
+}
+
+#[test]
 fn grandchild_tcp_server_is_terminated_within_2_seconds() -> Result<(), Box<dyn std::error::Error>>
 {
     let temp = tempfile::tempdir()?;
