@@ -407,6 +407,19 @@ pub fn validate_spec(spec: &WorkflowSpec) -> Result<(), SchemaError> {
     if !is_valid_kebab_slug(&spec.workflow_slug) {
         return Err(SchemaError::InvalidSlug(spec.workflow_slug.clone()));
     }
+    if !is_valid_kebab_slug(&spec.pack) {
+        return Err(SchemaError::InvalidSlug(spec.pack.clone()));
+    }
+    if spec.display_name.trim().is_empty()
+        || spec.display_name.contains('\r')
+        || spec.display_name.contains('\n')
+        || spec.display_name.contains('\0')
+        || spec.display_name.contains("---")
+    {
+        return Err(SchemaError::InvalidSkillFrontmatter(
+            "`display_name` must be non-empty and free of newlines, NUL, or `---`".to_string(),
+        ));
+    }
 
     for (field, value) in [
         ("security_pass", spec.floors.security_pass),
@@ -520,6 +533,84 @@ pub fn validate_antigravity_plugin_json(value: &Value) -> Result<(), SchemaError
     Ok(())
 }
 
+fn strip_matching_quotes(s: &str) -> &str {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2 {
+        let bytes = trimmed.as_bytes();
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            return &trimmed[1..trimmed.len() - 1];
+        }
+    }
+    trimmed
+}
+
+fn parse_allowed_tool_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut paren_depth: usize = 0;
+
+    for ch in raw.chars() {
+        match in_quote {
+            Some(q) => {
+                cur.push(ch);
+                if ch == q {
+                    in_quote = None;
+                }
+            }
+            None => match ch {
+                '"' | '\'' => {
+                    in_quote = Some(ch);
+                    cur.push(ch);
+                }
+                '(' => {
+                    paren_depth += 1;
+                    cur.push(ch);
+                }
+                ')' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    cur.push(ch);
+                }
+                '[' | ']' | ',' if paren_depth == 0 => {
+                    let tok = strip_matching_quotes(&cur).trim();
+                    if !tok.is_empty() {
+                        tokens.push(tok.to_string());
+                    }
+                    cur.clear();
+                }
+                c if c.is_whitespace() && paren_depth == 0 => {
+                    let tok = strip_matching_quotes(&cur).trim();
+                    if !tok.is_empty() {
+                        tokens.push(tok.to_string());
+                    }
+                    cur.clear();
+                }
+                c => cur.push(c),
+            },
+        }
+    }
+
+    let tok = strip_matching_quotes(&cur).trim();
+    if !tok.is_empty() {
+        tokens.push(tok.to_string());
+    }
+    tokens
+}
+
+fn is_forbidden_bash_tool(tok: &str) -> bool {
+    let normalized: String = tok
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "bash" | "bash(*)" | "bash(*:*)" | "bash(**)"
+    )
+}
+
 pub fn validate_skill_frontmatter(content: &str, expected_slug: &str) -> Result<(), SchemaError> {
     let trimmed = content.trim_start_matches('\u{feff}');
     let mut lines = trimmed.lines();
@@ -531,7 +622,9 @@ pub fn validate_skill_frontmatter(content: &str, expected_slug: &str) -> Result<
 
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
-    let mut allowed_tools: Option<String> = None;
+    let mut allowed_tools_seen = false;
+    let mut allowed_tools_parts: Vec<String> = Vec::new();
+    let mut in_allowed_tools_block = false;
     let mut closed = false;
 
     for line in lines {
@@ -539,12 +632,62 @@ pub fn validate_skill_frontmatter(content: &str, expected_slug: &str) -> Result<
             closed = true;
             break;
         }
+
+        if in_allowed_tools_block {
+            if line.trim().is_empty() || line.trim_start().starts_with('#') {
+                continue;
+            }
+            if line.starts_with(' ') || line.starts_with('\t') {
+                let item_line = line.trim();
+                if let Some(after_dash) = item_line.strip_prefix('-') {
+                    if after_dash.is_empty() || after_dash.starts_with(|c: char| c.is_whitespace())
+                    {
+                        allowed_tools_parts.push(after_dash.trim().to_string());
+                        continue;
+                    }
+                }
+                allowed_tools_parts.push(item_line.to_string());
+                continue;
+            }
+            in_allowed_tools_block = false;
+        }
+
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+
         if let Some(rest) = line.strip_prefix("name:") {
-            name = Some(rest.trim().trim_matches('"').trim_matches('\'').to_string());
+            if name.is_some() {
+                return Err(SchemaError::InvalidSkillFrontmatter(
+                    "duplicate top-level key `name`".to_string(),
+                ));
+            }
+            name = Some(strip_matching_quotes(rest).trim().to_string());
         } else if let Some(rest) = line.strip_prefix("description:") {
-            description = Some(rest.trim().trim_matches('"').trim_matches('\'').to_string());
+            if description.is_some() {
+                return Err(SchemaError::InvalidSkillFrontmatter(
+                    "duplicate top-level key `description`".to_string(),
+                ));
+            }
+            let raw_desc = rest.trim();
+            if matches!(raw_desc, ">" | "|" | ">-" | "|-" | ">+" | "|+") {
+                return Err(SchemaError::InvalidSkillFrontmatter(format!(
+                    "block scalar indicator `{raw_desc}` is forbidden in `description`"
+                )));
+            }
+            description = Some(strip_matching_quotes(raw_desc).to_string());
         } else if let Some(rest) = line.strip_prefix("allowed-tools:") {
-            allowed_tools = Some(rest.trim().to_string());
+            if allowed_tools_seen {
+                return Err(SchemaError::InvalidSkillFrontmatter(
+                    "duplicate top-level key `allowed-tools`".to_string(),
+                ));
+            }
+            allowed_tools_seen = true;
+            in_allowed_tools_block = true;
+            let inline = rest.trim();
+            if !inline.is_empty() {
+                allowed_tools_parts.push(inline.to_string());
+            }
         }
     }
 
@@ -566,19 +709,16 @@ pub fn validate_skill_frontmatter(content: &str, expected_slug: &str) -> Result<
     let desc = description.ok_or_else(|| {
         SchemaError::InvalidSkillFrontmatter("missing required `description` field".to_string())
     })?;
-    if desc.is_empty() || desc.len() >= 1024 {
+    if desc.trim().is_empty() || desc.len() >= 1024 {
         return Err(SchemaError::InvalidSkillFrontmatter(format!(
-            "`description` length must be 1..1023 chars, got {}",
+            "`description` length must be 1..1023 non-whitespace chars, got {}",
             desc.len()
         )));
     }
 
-    if let Some(tools) = allowed_tools {
-        for tok in tools
-            .split(|c: char| c.is_whitespace() || c == ',')
-            .filter(|s| !s.is_empty())
-        {
-            if tok == "Bash" || tok == "Bash(*)" {
+    for part in allowed_tools_parts {
+        for tok in parse_allowed_tool_tokens(&part) {
+            if is_forbidden_bash_tool(&tok) {
                 return Err(SchemaError::InvalidSkillFrontmatter(format!(
                     "unrestricted shell permission `{tok}` is forbidden in `allowed-tools`"
                 )));

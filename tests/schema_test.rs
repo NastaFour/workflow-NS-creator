@@ -107,3 +107,79 @@ fn appdata_dir_honors_wc_appdata_override() -> Result<(), Box<dyn std::error::Er
     assert_eq!(resolved?, expected);
     Ok(())
 }
+
+#[test]
+fn validates_pack_and_display_name_in_spec() {
+    let mut bad_pack = WorkflowSpec::sample("demo-flow", "Invalid_Pack", "./out");
+    assert!(validate_spec(&bad_pack).is_err());
+    bad_pack.pack = "web-localhost".to_string();
+    assert!(validate_spec(&bad_pack).is_ok());
+
+    for bad_display in [
+        "",
+        "   ",
+        "Line1\nLine2",
+        "Line1\rLine2",
+        "Null\0Name",
+        "Front---Matter",
+    ] {
+        let mut spec = WorkflowSpec::sample("demo-flow", "web-localhost", "./out");
+        spec.display_name = bad_display.to_string();
+        assert!(
+            validate_spec(&spec).is_err(),
+            "expected error for display_name `{bad_display:?}`"
+        );
+    }
+}
+
+#[test]
+fn skill_frontmatter_rejects_duplicates_block_scalars_and_bash_variants() {
+    let dup_name = "---\nname: demo-flow\nname: demo-flow\ndescription: \"Ok\"\n---\n";
+    assert!(validate_skill_frontmatter(dup_name, "demo-flow").is_err());
+
+    let dup_desc = "---\nname: demo-flow\ndescription: \"One\"\ndescription: \"Two\"\n---\n";
+    assert!(validate_skill_frontmatter(dup_desc, "demo-flow").is_err());
+
+    let dup_tools =
+        "---\nname: demo-flow\ndescription: \"Ok\"\nallowed-tools: Read\nallowed-tools: Write\n---\n";
+    assert!(validate_skill_frontmatter(dup_tools, "demo-flow").is_err());
+
+    for blank in ["", "   ", "\"   \"", "'   '"] {
+        let fm = format!("---\nname: demo-flow\ndescription: {blank}\n---\n");
+        assert!(
+            validate_skill_frontmatter(&fm, "demo-flow").is_err(),
+            "expected error for blank description `{blank}`"
+        );
+    }
+
+    for indicator in [">", "|", ">-", "|-", ">+", "|+"] {
+        let fm = format!("---\nname: demo-flow\ndescription: {indicator}\n  folded text\n---\n");
+        assert!(
+            validate_skill_frontmatter(&fm, "demo-flow").is_err(),
+            "expected error for block scalar `{indicator}`"
+        );
+    }
+
+    for bad_tools in [
+        "allowed-tools: [Read, Bash]",
+        "allowed-tools: [Read, \"bash(*)\"]",
+        "allowed-tools: ['bash(*:*)']",
+        "allowed-tools: Read 'BASH(**)'",
+        "allowed-tools: Read bash( * )",
+        "allowed-tools:\n  - Read\n  - \"Bash( * )\"",
+        "allowed-tools:\n  - Read\n  - bash(*:*)",
+    ] {
+        let fm = format!("---\nname: demo-flow\ndescription: \"Ok\"\n{bad_tools}\n---\n");
+        assert!(
+            validate_skill_frontmatter(&fm, "demo-flow").is_err(),
+            "expected error for `{bad_tools}`"
+        );
+    }
+
+    let valid_block = "---\nname: demo-flow\ndescription: \"Ok\"\nallowed-tools:\n  - Read\n  - \"Bash(node:*)\"\n  - 'Bash(python:*)'\n---\n";
+    assert!(validate_skill_frontmatter(valid_block, "demo-flow").is_ok());
+
+    let valid_flow =
+        "---\nname: demo-flow\ndescription: \"Ok\"\nallowed-tools: [Read, \"Bash(node:*)\"]\n---\n";
+    assert!(validate_skill_frontmatter(valid_flow, "demo-flow").is_ok());
+}

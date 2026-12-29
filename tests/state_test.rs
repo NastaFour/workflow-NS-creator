@@ -122,3 +122,68 @@ fn static_eta_priors_match_packs() {
     assert_eq!(static_eta_prior("roblox-vfx").compute_max_secs, 180);
     assert_eq!(static_eta_prior("custom-cli").compute_min_secs, 10);
 }
+
+#[test]
+fn snapshot_and_rollback_reject_non_directories_and_overlapping_paths(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use workflow_creator::state::StateError;
+
+    let temp = tempfile::tempdir()?;
+    let appdata = temp.path().join("appdata");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("a.txt"), "hello")?;
+
+    // Reject non-directory file passed as workspace to snapshot_iteration.
+    let regular_file = temp.path().join("file.txt");
+    fs::write(&regular_file, "not a dir")?;
+    assert!(snapshot_iteration(&appdata, "run-err", 1, &regular_file).is_err());
+
+    // Reject appdata nested inside workspace.
+    let nested_appdata = workspace.join("appdata-inside");
+    assert!(matches!(
+        snapshot_iteration(&nested_appdata, "run-err", 1, &workspace),
+        Err(StateError::OverlappingPaths(_))
+    ));
+
+    // Reject workspace nested inside appdata.
+    fs::create_dir_all(&appdata)?;
+    let nested_ws = appdata.join("ws-inside");
+    fs::create_dir_all(&nested_ws)?;
+    assert!(matches!(
+        snapshot_iteration(&appdata, "run-err", 1, &nested_ws),
+        Err(StateError::OverlappingPaths(_))
+    ));
+
+    // Create a valid snapshot, then verify rollback rejects overlapping paths.
+    snapshot_iteration(&appdata, "run-ok", 1, &workspace)?;
+    assert!(matches!(
+        rollback_to_iteration(&appdata, "run-ok", 1, &nested_ws),
+        Err(StateError::OverlappingPaths(_))
+    ));
+    assert!(matches!(
+        rollback_to_iteration(&nested_appdata, "run-ok", 1, &workspace),
+        Err(StateError::OverlappingPaths(_))
+    ));
+
+    // Reject non-directory file passed as snapshot source on rollback.
+    let bad_snap_dir = appdata
+        .join("WorkflowCreator")
+        .join("runs")
+        .join("run-bad-snap")
+        .join("snapshots");
+    fs::create_dir_all(&bad_snap_dir)?;
+    fs::write(bad_snap_dir.join("iter-1"), "not a directory")?;
+    assert!(rollback_to_iteration(&appdata, "run-bad-snap", 1, &workspace).is_err());
+
+    // Reject non-directory file passed as workspace destination on rollback.
+    assert!(rollback_to_iteration(&appdata, "run-ok", 1, &regular_file).is_err());
+
+    // Re-snapshot and rollback succeed via staged swap without losing existing content.
+    fs::write(workspace.join("a.txt"), "v2")?;
+    snapshot_iteration(&appdata, "run-ok", 1, &workspace)?;
+    fs::write(workspace.join("a.txt"), "v3-dirty")?;
+    rollback_to_iteration(&appdata, "run-ok", 1, &workspace)?;
+    assert_eq!(fs::read_to_string(workspace.join("a.txt"))?, "v2");
+    Ok(())
+}

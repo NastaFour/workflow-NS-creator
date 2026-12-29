@@ -361,3 +361,160 @@ async fn nano_banana_offline_svg_fallback_and_cache_hit() -> Result<(), Box<dyn 
     assert!(build_cli_worker_command("unknown", "grade").is_none());
     Ok(())
 }
+
+#[test]
+fn stage1_empty_cases_fail_closed_and_command_exec_is_gated_and_scrubbed(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use workflow_creator::eval::run_stage1_with_options;
+
+    let temp = tempfile::tempdir()?;
+    let empty = EvalsSpec {
+        schema_version: "1.0".to_string(),
+        cases: Vec::new(),
+    };
+    let empty_res = run_stage1(&empty, temp.path(), None, false);
+    assert!(!empty_res.pass);
+    assert!((empty_res.pass1_rate - 0.0).abs() < f64::EPSILON);
+
+    let cmd_spec = EvalsSpec {
+        schema_version: "1.0".to_string(),
+        cases: vec![EvalCase {
+            id: "check_env_scrubbed".to_string(),
+            kind: "command_exit_zero".to_string(),
+            target: None,
+            pattern: None,
+            expected: None,
+            cmd: Some(json!([
+                "node",
+                "-e",
+                "process.exit(process.env.OPENAI_API_KEY ? 1 : 0)"
+            ])),
+            timeout_secs: 5,
+        }],
+    };
+
+    let blocked = run_stage1(&cmd_spec, temp.path(), None, false);
+    assert!(!blocked.pass);
+    assert_eq!(
+        blocked.results[0].detail,
+        "command_exit_zero disabled without --allow-exec"
+    );
+
+    let prev = std::env::var_os("OPENAI_API_KEY");
+    std::env::set_var("OPENAI_API_KEY", "sk-test-should-be-scrubbed-1234567890");
+    let allowed = run_stage1_with_options(&cmd_spec, temp.path(), None, false, true);
+    match prev {
+        Some(v) => std::env::set_var("OPENAI_API_KEY", v),
+        None => std::env::remove_var("OPENAI_API_KEY"),
+    }
+    assert!(
+        allowed.pass,
+        "expected scrubbed command_exit_zero to pass, got {:?}",
+        allowed.results
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_eval_stage1_runs_stage0_first_and_gates_allow_exec() -> Result<(), Box<dyn std::error::Error>>
+{
+    let temp = tempfile::tempdir()?;
+    let spec_path = temp.path().join("spec.json");
+    let spec = WorkflowSpec::sample("eval-gate", "web-localhost", "./out");
+    fs::write(&spec_path, serde_json::to_string_pretty(&spec)?)?;
+
+    // Candidate fails Stage 0 (unrestricted Bash in SKILL.md) even though evals.json passes.
+    let bad_cand = temp.path().join("bad-cand");
+    fs::create_dir_all(bad_cand.join("skills/eval-gate"))?;
+    fs::create_dir_all(bad_cand.join("evals"))?;
+    fs::write(
+        bad_cand.join("plugin.json"),
+        serde_json::to_string(&json!({ "name": "eval-gate", "description": "Bad" }))?,
+    )?;
+    fs::write(
+        bad_cand.join("skills/eval-gate/SKILL.md"),
+        "---\nname: eval-gate\ndescription: \"Bad\"\nallowed-tools: Bash\n---\n",
+    )?;
+    fs::write(
+        bad_cand.join("evals/evals.json"),
+        serde_json::to_string(&json!({
+            "schema_version": "1.0",
+            "cases": [{
+                "id": "exists",
+                "kind": "file_exists",
+                "target": "plugin.json",
+                "timeout_secs": 5
+            }]
+        }))?,
+    )?;
+
+    assert_cmd::Command::cargo_bin("workflow-creator")?
+        .args([
+            "eval",
+            "--spec",
+            &spec_path.to_string_lossy(),
+            "--candidate",
+            &bad_cand.to_string_lossy(),
+            "--stage",
+            "1",
+        ])
+        .assert()
+        .code(3);
+
+    // Clean candidate with trusted --evals containing command_exit_zero.
+    let good_cand = temp.path().join("good-cand");
+    fs::create_dir_all(good_cand.join("skills/eval-gate"))?;
+    fs::write(
+        good_cand.join("plugin.json"),
+        serde_json::to_string(&json!({ "name": "eval-gate", "description": "Good" }))?,
+    )?;
+    fs::write(
+        good_cand.join("skills/eval-gate/SKILL.md"),
+        "---\nname: eval-gate\ndescription: \"Good\"\nallowed-tools: Read Bash(node:*)\n---\n",
+    )?;
+    let trusted_evals = temp.path().join("trusted-evals.json");
+    fs::write(
+        &trusted_evals,
+        serde_json::to_string(&json!({
+            "schema_version": "1.0",
+            "cases": [{
+                "id": "cmd_case",
+                "kind": "command_exit_zero",
+                "cmd": ["node", "-e", "process.exit(0)"],
+                "timeout_secs": 5
+            }]
+        }))?,
+    )?;
+
+    assert_cmd::Command::cargo_bin("workflow-creator")?
+        .args([
+            "eval",
+            "--spec",
+            &spec_path.to_string_lossy(),
+            "--candidate",
+            &good_cand.to_string_lossy(),
+            "--stage",
+            "1",
+            "--evals",
+            &trusted_evals.to_string_lossy(),
+        ])
+        .assert()
+        .code(1);
+
+    assert_cmd::Command::cargo_bin("workflow-creator")?
+        .args([
+            "eval",
+            "--spec",
+            &spec_path.to_string_lossy(),
+            "--candidate",
+            &good_cand.to_string_lossy(),
+            "--stage",
+            "1",
+            "--evals",
+            &trusted_evals.to_string_lossy(),
+            "--allow-exec",
+        ])
+        .assert()
+        .code(0);
+    Ok(())
+}

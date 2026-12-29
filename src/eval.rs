@@ -162,7 +162,7 @@ fn resolve_confined_target(workdir: &Path, target: &str) -> Result<std::path::Pa
     Ok(joined)
 }
 
-fn evaluate_case(case: &EvalCase, workdir: &Path) -> Stage1CaseResult {
+fn evaluate_case(case: &EvalCase, workdir: &Path, allow_exec: bool) -> Stage1CaseResult {
     match case.kind.as_str() {
         "file_exists" => {
             let target = case.target.as_deref().unwrap_or("");
@@ -267,6 +267,14 @@ fn evaluate_case(case: &EvalCase, workdir: &Path) -> Stage1CaseResult {
             }
         }
         "command_exit_zero" => {
+            if !allow_exec {
+                return Stage1CaseResult {
+                    id: case.id.clone(),
+                    kind: case.kind.clone(),
+                    pass: false,
+                    detail: "command_exit_zero disabled without --allow-exec".to_string(),
+                };
+            }
             let Some(cmd) = case.cmd.as_ref().and_then(parse_command_spec) else {
                 return Stage1CaseResult {
                     id: case.id.clone(),
@@ -278,6 +286,8 @@ fn evaluate_case(case: &EvalCase, workdir: &Path) -> Stage1CaseResult {
             match Command::new(&cmd.0)
                 .args(&cmd.1)
                 .current_dir(workdir)
+                .env_clear()
+                .envs(crate::preview::scrub_secret_env_vars(std::env::vars()))
                 .output()
             {
                 Ok(out) if out.status.success() => Stage1CaseResult {
@@ -309,29 +319,33 @@ fn evaluate_case(case: &EvalCase, workdir: &Path) -> Stage1CaseResult {
     }
 }
 
-/// Evaluates Stage-1 deterministic cases and computes a failure fingerprint + stall flag.
-pub fn run_stage1(
+/// Evaluates Stage-1 deterministic cases with explicit execution gating and computes
+/// a failure fingerprint + stall flag.
+pub fn run_stage1_with_options(
     spec: &EvalsSpec,
     workdir: &Path,
     previous_fingerprint: Option<&str>,
     artifact_hash_changed: bool,
+    allow_exec: bool,
 ) -> Stage1Result {
     let results: Vec<Stage1CaseResult> = spec
         .cases
         .iter()
-        .map(|c| evaluate_case(c, workdir))
+        .map(|c| evaluate_case(c, workdir, allow_exec))
         .collect();
     let passed = results.iter().filter(|r| r.pass).count();
     let total = results.len();
     let pass1_rate = if total == 0 {
-        1.0
+        0.0
     } else {
         passed as f64 / total as f64
     };
-    let pass = passed == total;
+    let pass = total > 0 && passed == total;
 
     let error_fingerprint = if pass {
         None
+    } else if total == 0 {
+        Some(sha256_hex("empty_evals"))
     } else {
         let mut failed_lines: Vec<String> = results
             .iter()
@@ -356,6 +370,23 @@ pub fn run_stage1(
         stalled,
         results,
     }
+}
+
+/// Evaluates Stage-1 deterministic cases with `allow_exec = false` and computes
+/// a failure fingerprint + stall flag.
+pub fn run_stage1(
+    spec: &EvalsSpec,
+    workdir: &Path,
+    previous_fingerprint: Option<&str>,
+    artifact_hash_changed: bool,
+) -> Stage1Result {
+    run_stage1_with_options(
+        spec,
+        workdir,
+        previous_fingerprint,
+        artifact_hash_changed,
+        false,
+    )
 }
 
 /// Resolves position-swapped `(A,B)/(B,A)` blind comparison votes deterministically.

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tempfile::Builder;
 use thiserror::Error;
 
 use crate::schema::{CircuitBreakers, SchemaError};
@@ -20,6 +21,8 @@ pub enum StateError {
     SnapshotNotFound(u64),
     #[error("invalid run_id `{0}`: must match [A-Za-z0-9_-]{{1,64}}")]
     InvalidRunId(String),
+    #[error("overlapping paths forbidden: {0}")]
+    OverlappingPaths(String),
 }
 
 pub fn is_valid_run_id(run_id: &str) -> bool {
@@ -202,6 +205,95 @@ pub fn load_issues(appdata_dir: &Path, run_id: &str) -> Result<Vec<IssueEntry>, 
     Ok(serde_json::from_str(&raw)?)
 }
 
+fn canonicalize_existing_or_parent(path: &Path) -> Result<PathBuf, std::io::Error> {
+    let mut existing = path.to_path_buf();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(file_name) = existing.file_name() else {
+            break;
+        };
+        tail.push(file_name.to_os_string());
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut base = if existing.as_os_str().is_empty() {
+        std::env::current_dir()?
+    } else if existing.exists() {
+        fs::canonicalize(&existing)?
+    } else {
+        existing
+    };
+    for part in tail.into_iter().rev() {
+        if part == "." {
+            continue;
+        } else if part == ".." {
+            base.pop();
+        } else {
+            base.push(part);
+        }
+    }
+    Ok(base)
+}
+
+fn ensure_disjoint_paths(a: &Path, b: &Path, label: &str) -> Result<(), StateError> {
+    let canon_a = canonicalize_existing_or_parent(a)?;
+    let canon_b = canonicalize_existing_or_parent(b)?;
+    if canon_a.starts_with(&canon_b) || canon_b.starts_with(&canon_a) {
+        return Err(StateError::OverlappingPaths(format!(
+            "{label}: `{}` overlaps `{}`",
+            canon_a.display(),
+            canon_b.display()
+        )));
+    }
+    Ok(())
+}
+
+fn staged_replace_dir(src: &Path, dst: &Path) -> Result<(), StateError> {
+    if !src.is_dir() {
+        return Err(StateError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("source path is not a directory: {}", src.display()),
+        )));
+    }
+    let parent = match dst.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)?;
+
+    let staging = Builder::new()
+        .prefix(".wc-swap-stage-")
+        .tempdir_in(parent)?;
+    copy_dir_recursive(src, staging.path())?;
+    let staging_path = staging.keep();
+
+    if dst.exists() {
+        let backup = Builder::new()
+            .prefix(".wc-swap-backup-")
+            .tempdir_in(parent)?;
+        let backup_path = backup.keep();
+        if let Err(err) = fs::remove_dir(&backup_path) {
+            let _ = fs::remove_dir_all(&staging_path);
+            return Err(err.into());
+        }
+        if let Err(err) = fs::rename(dst, &backup_path) {
+            let _ = fs::remove_dir_all(&staging_path);
+            return Err(err.into());
+        }
+        if let Err(err) = fs::rename(&staging_path, dst) {
+            let _ = fs::rename(&backup_path, dst);
+            let _ = fs::remove_dir_all(&staging_path);
+            return Err(err.into());
+        }
+        let _ = fs::remove_dir_all(&backup_path);
+    } else if let Err(err) = fs::rename(&staging_path, dst) {
+        let _ = fs::remove_dir_all(&staging_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 pub fn snapshot_iteration(
     appdata_dir: &Path,
     run_id: &str,
@@ -209,13 +301,21 @@ pub fn snapshot_iteration(
     workspace_dir: &Path,
 ) -> Result<PathBuf, StateError> {
     ensure_valid_run_id(run_id)?;
+    if !workspace_dir.is_dir() {
+        return Err(StateError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "workspace path is not a directory: {}",
+                workspace_dir.display()
+            ),
+        )));
+    }
     let dest = run_dir(appdata_dir, run_id)
         .join("snapshots")
         .join(format!("iter-{iter}"));
-    if dest.exists() {
-        fs::remove_dir_all(&dest)?;
-    }
-    copy_dir_recursive(workspace_dir, &dest)?;
+    ensure_disjoint_paths(workspace_dir, appdata_dir, "workspace/appdata")?;
+    ensure_disjoint_paths(workspace_dir, &dest, "workspace/snapshot")?;
+    staged_replace_dir(workspace_dir, &dest)?;
     Ok(dest)
 }
 
@@ -231,13 +331,27 @@ pub fn rollback_to_iteration(
     let src = run_dir(appdata_dir, run_id)
         .join("snapshots")
         .join(format!("iter-{target_iter}"));
+    ensure_disjoint_paths(workspace_dir, appdata_dir, "workspace/appdata")?;
+    ensure_disjoint_paths(workspace_dir, &src, "workspace/snapshot")?;
     if !src.exists() {
         return Err(StateError::SnapshotNotFound(target_iter));
     }
-    if workspace_dir.exists() {
-        fs::remove_dir_all(workspace_dir)?;
+    if !src.is_dir() {
+        return Err(StateError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("snapshot path is not a directory: {}", src.display()),
+        )));
     }
-    copy_dir_recursive(&src, workspace_dir)?;
+    if workspace_dir.exists() && !workspace_dir.is_dir() {
+        return Err(StateError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "workspace path is not a directory: {}",
+                workspace_dir.display()
+            ),
+        )));
+    }
+    staged_replace_dir(&src, workspace_dir)?;
     Ok(())
 }
 

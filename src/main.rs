@@ -1,11 +1,11 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 
-use workflow_creator::eval::{run_stage0, run_stage1};
+use workflow_creator::eval::{run_stage0, run_stage1_with_options};
 use workflow_creator::export::{export_bundle, ExportError, ExportOptions};
 use workflow_creator::host_port::{compile_step, run_doctor, HostPortError};
 use workflow_creator::preview::{
@@ -73,6 +73,10 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         stage: u8,
         #[arg(long)]
+        evals: Option<PathBuf>,
+        #[arg(long)]
+        allow_exec: bool,
+        #[arg(long)]
         json: bool,
     },
     /// Launch the 127.0.0.1 Review Studio or run headless feedback collection.
@@ -116,6 +120,42 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+}
+
+fn resolve_confined_evals_path(candidate: &Path) -> Result<PathBuf, anyhow::Error> {
+    let canon_candidate = fs::canonicalize(candidate)
+        .with_context(|| format!("failed to canonicalize candidate {}", candidate.display()))?;
+    let evals_dir = candidate.join("evals");
+    let raw_evals_path = evals_dir.join("evals.json");
+    let dir_meta = fs::symlink_metadata(&evals_dir)
+        .with_context(|| format!("missing evals directory at {}", evals_dir.display()))?;
+    if dir_meta.file_type().is_symlink() {
+        anyhow::bail!(
+            "evals directory must not be a symlink: {}",
+            evals_dir.display()
+        );
+    }
+    let file_meta = fs::symlink_metadata(&raw_evals_path)
+        .with_context(|| format!("missing evals file at {}", raw_evals_path.display()))?;
+    if file_meta.file_type().is_symlink() {
+        anyhow::bail!(
+            "evals file must not be a symlink: {}",
+            raw_evals_path.display()
+        );
+    }
+    let canon_evals = fs::canonicalize(&raw_evals_path).with_context(|| {
+        format!(
+            "failed to canonicalize evals at {}",
+            raw_evals_path.display()
+        )
+    })?;
+    if !canon_evals.starts_with(&canon_candidate) {
+        anyhow::bail!(
+            "evals file escapes candidate directory: {}",
+            raw_evals_path.display()
+        );
+    }
+    Ok(canon_evals)
 }
 
 fn load_spec_file(path: &PathBuf) -> Result<WorkflowSpec, anyhow::Error> {
@@ -249,6 +289,8 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
             spec,
             candidate,
             stage,
+            evals,
+            allow_exec,
             json,
         } => {
             let parsed_spec = load_spec_file(&spec)?;
@@ -272,12 +314,29 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
                     Ok(if res.pass { 0 } else { 3 })
                 }
                 1 => {
-                    let evals_path = candidate.join("evals").join("evals.json");
+                    let s0 = run_stage0(&candidate, &parsed_spec.workflow_slug)?;
+                    if !s0.pass {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&s0)?);
+                        } else {
+                            println!(
+                                "Stage 0: FAIL ({} findings, {} ms)",
+                                s0.findings.len(),
+                                s0.duration_ms
+                            );
+                        }
+                        return Ok(3);
+                    }
+                    let evals_path = match evals {
+                        Some(path) => path,
+                        None => resolve_confined_evals_path(&candidate)?,
+                    };
                     let raw = fs::read_to_string(&evals_path).with_context(|| {
                         format!("missing evals file at {}", evals_path.display())
                     })?;
-                    let evals: EvalsSpec = serde_json::from_str(&raw)?;
-                    let res = run_stage1(&evals, &candidate, None, false);
+                    let parsed_evals: EvalsSpec = serde_json::from_str(&raw)?;
+                    let res =
+                        run_stage1_with_options(&parsed_evals, &candidate, None, false, allow_exec);
                     if json {
                         println!("{}", serde_json::to_string_pretty(&res)?);
                     } else {

@@ -217,3 +217,120 @@ fn cli_export_returns_exit_code_2_on_invalid_slug() -> Result<(), Box<dyn std::e
     cmd.assert().code(2);
     Ok(())
 }
+
+#[test]
+fn static_scanner_flags_non_utf8_text_and_still_scans_lossy_bytes(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::create_dir_all(root.join("skills/utf8-flow"))?;
+
+    let fake_key = format!("{}{}1234567890ABCDEFGHIJ", "AI", "za");
+    let mut bad_txt = vec![0xFF, 0xFE, b' '];
+    bad_txt.extend_from_slice(fake_key.as_bytes());
+    fs::write(root.join("corrupt.txt"), &bad_txt)?;
+
+    let mut bad_plugin = vec![0xFF, 0xFE];
+    bad_plugin.extend_from_slice(b"{\"name\":\"utf8-flow\"}");
+    fs::write(root.join("plugin.json"), &bad_plugin)?;
+
+    let mut bad_bin = vec![0x00, 0xFF, 0xFE];
+    bad_bin.extend_from_slice(fake_key.as_bytes());
+    fs::write(root.join("blob.bin"), &bad_bin)?;
+
+    let findings = scan_bundle_static(root, "utf8-flow")?;
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.rule_id == "NON-UTF8-TEXT" && f.rel_path == "corrupt.txt"),
+        "expected NON-UTF8-TEXT for corrupt.txt, got {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.rule_id == "NON-UTF8-TEXT" && f.rel_path == "plugin.json"),
+        "expected NON-UTF8-TEXT for plugin.json, got {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.rule_id == "SECRET-LITERAL" && f.rel_path == "corrupt.txt"),
+        "expected SECRET-LITERAL in corrupt.txt lossy scan, got {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.rule_id == "SECRET-LITERAL" && f.rel_path == "blob.bin"),
+        "expected SECRET-LITERAL in blob.bin lossy scan, got {findings:?}"
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.rule_id == "NON-UTF8-TEXT" && f.rel_path == "blob.bin"),
+        "did not expect NON-UTF8-TEXT for binary blob.bin, got {findings:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn static_scanner_rejects_symlinks_when_supported() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("bundle");
+    fs::create_dir_all(&root)?;
+    let target = temp.path().join("outside.txt");
+    fs::write(&target, "outside data")?;
+
+    let link_path = root.join("link.txt");
+    #[cfg(unix)]
+    let link_res = std::os::unix::fs::symlink(&target, &link_path);
+    #[cfg(windows)]
+    let link_res = std::os::windows::fs::symlink_file(&target, &link_path);
+
+    match link_res {
+        Ok(()) => {
+            let findings = scan_bundle_static(&root, "demo-flow")?;
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.rule_id == "SYMLINK-FORBIDDEN" && f.rel_path == "link.txt"),
+                "expected SYMLINK-FORBIDDEN, got {findings:?}"
+            );
+        }
+        Err(err) => {
+            // Skip gracefully on hosts without symlink privilege (e.g. Windows without Dev Mode).
+            eprintln!("skipping symlink assertion (symlink creation unavailable: {err})");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn export_escapes_yaml_special_chars_in_skill_frontmatter() -> Result<(), Box<dyn std::error::Error>>
+{
+    let temp = tempfile::tempdir()?;
+    let spec_path = temp.path().join("spec.json");
+    let target_dir = temp.path().join("exports");
+    let mut spec = WorkflowSpec::sample(
+        "yaml-escape",
+        "web-localhost",
+        &target_dir.to_string_lossy(),
+    );
+    spec.display_name = "Flow \"Quoted\" \\ Slash".to_string();
+    fs::write(&spec_path, serde_json::to_string_pretty(&spec)?)?;
+
+    let opts = ExportOptions {
+        spec_path,
+        run_id: "yaml-run".to_string(),
+        target_dir,
+        force: false,
+        update_scripts: false,
+        run_external_scanners: false,
+    };
+    let result = export_bundle(&opts)?;
+    let skill_md = fs::read_to_string(result.export_path.join("skills/yaml-escape/SKILL.md"))?;
+    assert!(
+        skill_md.contains(r#"Flow \"Quoted\" \\ Slash"#),
+        "expected escaped YAML description in SKILL.md, got:\n{skill_md}"
+    );
+    Ok(())
+}

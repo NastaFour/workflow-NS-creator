@@ -11,7 +11,7 @@ use thiserror::Error;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use crate::host_port::run_doctor;
+use crate::host_port::{run_doctor, DoctorReport};
 use crate::schema::{
     validate_antigravity_plugin_json, validate_skill_frontmatter, validate_spec, EvalCase,
     EvalsSpec, ExportedConfig, ExternalPluginManifest, ManifestFileEntry, PluginAuthor,
@@ -107,13 +107,22 @@ fn collect_bundle_files(
     root: &Path,
     dir: &Path,
     out: &mut Vec<(String, PathBuf)>,
+    symlinks: &mut Vec<String>,
 ) -> Result<(), std::io::Error> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
+        let ft = entry.file_type()?;
         let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            collect_bundle_files(root, &path, out)?;
-        } else if entry.file_type()?.is_file() {
+        if ft.is_symlink() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            symlinks.push(rel);
+        } else if ft.is_dir() {
+            collect_bundle_files(root, &path, out, symlinks)?;
+        } else if ft.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
@@ -123,6 +132,33 @@ fn collect_bundle_files(
         }
     }
     Ok(())
+}
+
+fn is_text_bundle_file(rel: &str) -> bool {
+    const TEXT_EXTS: &[&str] = &[
+        ".md", ".json", ".mjs", ".js", ".py", ".luau", ".lua", ".txt", ".html", ".svg", ".toml",
+        ".yaml", ".yml",
+    ];
+    let file_name = rel.rsplit('/').next().unwrap_or(rel);
+    if file_name == "plugin.json" || file_name == "SKILL.md" {
+        return true;
+    }
+    let lower = file_name.to_ascii_lowercase();
+    TEXT_EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn escape_yaml_double_quoted(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn has_secret_token(text: &str) -> bool {
@@ -196,8 +232,18 @@ pub fn scan_bundle_static(
 ) -> Result<Vec<SecurityFinding>, ExportError> {
     let mut findings = Vec::new();
     let mut files = Vec::new();
-    collect_bundle_files(bundle_root, bundle_root, &mut files)?;
+    let mut symlinks = Vec::new();
+    collect_bundle_files(bundle_root, bundle_root, &mut files, &mut symlinks)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
+    symlinks.sort();
+
+    for rel in symlinks {
+        findings.push(SecurityFinding {
+            rule_id: "SYMLINK-FORBIDDEN".to_string(),
+            rel_path: rel,
+            message: "symlinks are forbidden in export bundles".to_string(),
+        });
+    }
 
     for (rel, path) in files {
         if rel.ends_with(".pyc") || rel.ends_with(".pyo") || rel.contains("__pycache__/") {
@@ -208,9 +254,31 @@ pub fn scan_bundle_static(
             });
             continue;
         }
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(err) => {
+                findings.push(SecurityFinding {
+                    rule_id: "UNREADABLE-FILE".to_string(),
+                    rel_path: rel,
+                    message: format!("failed to read file bytes: {err}"),
+                });
+                continue;
+            }
         };
+        let is_valid_utf8 = match std::str::from_utf8(&bytes) {
+            Ok(_) => true,
+            Err(err) => {
+                if is_text_bundle_file(&rel) {
+                    findings.push(SecurityFinding {
+                        rule_id: "NON-UTF8-TEXT".to_string(),
+                        rel_path: rel.clone(),
+                        message: format!("expected valid UTF-8 text file: {err}"),
+                    });
+                }
+                false
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes);
 
         if has_secret_token(&text) {
             findings.push(SecurityFinding {
@@ -235,7 +303,7 @@ pub fn scan_bundle_static(
             });
         }
 
-        if rel == "plugin.json" {
+        if rel == "plugin.json" && is_valid_utf8 {
             let parsed: serde_json::Value = serde_json::from_str(&text)?;
             if let Err(err) = validate_antigravity_plugin_json(&parsed) {
                 findings.push(SecurityFinding {
@@ -246,7 +314,7 @@ pub fn scan_bundle_static(
             }
         }
 
-        if rel == format!("skills/{expected_slug}/SKILL.md") {
+        if rel == format!("skills/{expected_slug}/SKILL.md") && is_valid_utf8 {
             if let Err(err) = validate_skill_frontmatter(&text, expected_slug) {
                 findings.push(SecurityFinding {
                     rule_id: "SKILL-FRONTMATTER".to_string(),
@@ -325,7 +393,7 @@ node skills/{slug}/scripts/_kernel/memory.mjs freeze --off\n\
 node skills/{slug}/scripts/_kernel/memory.mjs variance 0.5\n\
 ```\n",
         slug = spec.workflow_slug,
-        desc = desc.replace('"', "'"),
+        desc = escape_yaml_double_quoted(&desc),
         pack = spec.pack,
         display = spec.display_name,
         goal = spec.objective.primary_goal,
@@ -394,30 +462,50 @@ fn commit_staged_dir(staging: &Path, dest: &Path, force: bool) -> Result<(), Exp
     }
 }
 
-fn run_external_gates(
+fn run_external_gates_with_doctor(
+    doc: &DoctorReport,
     staging_path: &Path,
     slug: &str,
 ) -> (String, Option<i32>, Option<i32>, bool, Vec<SecurityFinding>) {
-    let doc = run_doctor();
     let staging_str = staging_path.to_string_lossy();
     let mut findings = Vec::new();
     let mut spector_exit = None;
     let mut shield_exit = None;
     let mut agy_ok = false;
 
+    let spector_discovered = doc.skills_gv.skill_spector.is_some();
+    let shield_discovered = doc.skills_gv.prompt_shield.is_some();
+
     if doc.node.found {
+        let node_exe = doc.node.path.as_deref().unwrap_or("node");
         if let Some(spector) = &doc.skills_gv.skill_spector {
-            if let Ok(out) = Command::new("node")
+            match Command::new(node_exe)
                 .args([spector.as_str(), staging_str.as_ref(), "--strict"])
                 .output()
             {
-                let code = out.status.code().unwrap_or(1);
-                spector_exit = Some(code);
-                if code != 0 {
+                Ok(out) => {
+                    let code = out.status.code().unwrap_or(1);
+                    spector_exit = Some(code);
+                    if code != 0 {
+                        let msg = format!(
+                            "{} {}",
+                            String::from_utf8_lossy(&out.stdout).trim(),
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        )
+                        .trim()
+                        .to_string();
+                        findings.push(SecurityFinding {
+                            rule_id: "SKILL-SPECTOR".to_string(),
+                            rel_path: ".".to_string(),
+                            message: msg,
+                        });
+                    }
+                }
+                Err(err) => {
                     findings.push(SecurityFinding {
-                        rule_id: "SKILL-SPECTOR".to_string(),
+                        rule_id: "EXTERNAL-SCANNER-ERROR".to_string(),
                         rel_path: ".".to_string(),
-                        message: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                        message: format!("failed to execute skill_spector via `{node_exe}`: {err}"),
                     });
                 }
             }
@@ -427,7 +515,7 @@ fn run_external_gates(
     if doc.python.found {
         let py_exe = doc.python.path.as_deref().unwrap_or("python");
         if let Some(shield) = &doc.skills_gv.prompt_shield {
-            if let Ok(out) = Command::new(py_exe)
+            match Command::new(py_exe)
                 .args([
                     shield.as_str(),
                     staging_str.as_ref(),
@@ -440,13 +528,22 @@ fn run_external_gates(
                 ])
                 .output()
             {
-                let code = out.status.code().unwrap_or(1);
-                shield_exit = Some(code);
-                if code != 0 {
+                Ok(out) => {
+                    let code = out.status.code().unwrap_or(1);
+                    shield_exit = Some(code);
+                    if code != 0 {
+                        findings.push(SecurityFinding {
+                            rule_id: "PROMPT-SHIELD".to_string(),
+                            rel_path: ".".to_string(),
+                            message: format!("safe_read.py exited with code {code}"),
+                        });
+                    }
+                }
+                Err(err) => {
                     findings.push(SecurityFinding {
-                        rule_id: "PROMPT-SHIELD".to_string(),
+                        rule_id: "EXTERNAL-SCANNER-ERROR".to_string(),
                         rel_path: ".".to_string(),
-                        message: format!("safe_read.py exited with code {code}"),
+                        message: format!("failed to execute prompt_shield via `{py_exe}`: {err}"),
                     });
                 }
             }
@@ -454,34 +551,55 @@ fn run_external_gates(
     }
 
     if doc.agy.found {
-        if let Ok(out) = Command::new("agy")
+        let agy_exe = doc.agy.path.as_deref().unwrap_or("agy");
+        match Command::new(agy_exe)
             .args(["plugin", "validate", staging_str.as_ref(), "--strict"])
             .output()
         {
-            agy_ok = out.status.success();
-            if !agy_ok {
+            Ok(out) => {
+                agy_ok = out.status.success();
+                if !agy_ok {
+                    findings.push(SecurityFinding {
+                        rule_id: "AGY-VALIDATE".to_string(),
+                        rel_path: format!("skills/{slug}/SKILL.md"),
+                        message: format!(
+                            "{} {}",
+                            String::from_utf8_lossy(&out.stdout).trim(),
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        )
+                        .trim()
+                        .to_string(),
+                    });
+                }
+            }
+            Err(err) => {
                 findings.push(SecurityFinding {
-                    rule_id: "AGY-VALIDATE".to_string(),
+                    rule_id: "EXTERNAL-SCANNER-ERROR".to_string(),
                     rel_path: format!("skills/{slug}/SKILL.md"),
-                    message: format!(
-                        "{} {}",
-                        String::from_utf8_lossy(&out.stdout).trim(),
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    )
-                    .trim()
-                    .to_string(),
+                    message: format!("failed to execute agy via `{agy_exe}`: {err}"),
                 });
             }
         }
     }
 
-    let scanner_mode = if spector_exit.is_some() || shield_exit.is_some() {
+    let any_discovered = spector_discovered || shield_discovered;
+    let all_discovered_ran = (!spector_discovered || spector_exit.is_some())
+        && (!shield_discovered || shield_exit.is_some());
+    let scanner_mode = if any_discovered && all_discovered_ran {
         "skillsgv_and_builtin".to_string()
     } else {
         "builtin_only".to_string()
     };
 
     (scanner_mode, spector_exit, shield_exit, agy_ok, findings)
+}
+
+fn run_external_gates(
+    staging_path: &Path,
+    slug: &str,
+) -> (String, Option<i32>, Option<i32>, bool, Vec<SecurityFinding>) {
+    let doc = run_doctor();
+    run_external_gates_with_doctor(&doc, staging_path, slug)
 }
 
 fn write_file(root: &Path, rel: &str, content: &str) -> Result<(), std::io::Error> {
@@ -674,7 +792,20 @@ pub fn export_bundle(opts: &ExportOptions) -> Result<ExportResult, ExportError> 
     }
 
     let mut file_paths = Vec::new();
-    collect_bundle_files(sroot, sroot, &mut file_paths)?;
+    let mut symlinks = Vec::new();
+    collect_bundle_files(sroot, sroot, &mut file_paths, &mut symlinks)?;
+    if !symlinks.is_empty() {
+        symlinks.sort();
+        let sym_findings = symlinks
+            .into_iter()
+            .map(|rel| SecurityFinding {
+                rule_id: "SYMLINK-FORBIDDEN".to_string(),
+                rel_path: rel,
+                message: "symlinks are forbidden in export bundles".to_string(),
+            })
+            .collect();
+        return Err(ExportError::SecurityBlocked(sym_findings));
+    }
     file_paths.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut manifest_files = Vec::new();
@@ -741,4 +872,134 @@ pub fn export_bundle(opts: &ExportOptions) -> Result<ExportResult, ExportError> 
         files_written,
         agy_validated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host_port::{SkillsGvPaths, ToolProbe};
+
+    fn empty_doctor() -> DoctorReport {
+        DoctorReport {
+            node: ToolProbe {
+                found: false,
+                path: None,
+                version: None,
+            },
+            python: ToolProbe {
+                found: false,
+                path: None,
+                version: None,
+            },
+            cargo: ToolProbe {
+                found: false,
+                path: None,
+                version: None,
+            },
+            agy: ToolProbe {
+                found: false,
+                path: None,
+                version: None,
+            },
+            engram: ToolProbe {
+                found: false,
+                path: None,
+                version: None,
+            },
+            gemini_api_key_set: false,
+            browser: ToolProbe {
+                found: false,
+                path: None,
+                version: None,
+            },
+            cli_workers: Vec::new(),
+            skills_gv: SkillsGvPaths {
+                skill_spector: None,
+                prompt_shield: None,
+                validate_skills: None,
+                verify_frontend_gates: None,
+                ui_diff: None,
+            },
+        }
+    }
+
+    #[test]
+    fn escape_yaml_double_quoted_handles_special_chars() {
+        let escaped = escape_yaml_double_quoted("a\\b\"c\nd\re");
+        assert_eq!(escaped, "a\\\\b\\\"c\\nd\\re");
+    }
+
+    #[test]
+    fn external_gates_fail_closed_on_spawn_error_and_require_all_discovered_scanners(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let mut doc = empty_doctor();
+        doc.node = ToolProbe {
+            found: true,
+            path: Some("/nonexistent-wc-node-bin".to_string()),
+            version: None,
+        };
+        doc.python = ToolProbe {
+            found: true,
+            path: Some("/nonexistent-wc-python-bin".to_string()),
+            version: None,
+        };
+        doc.agy = ToolProbe {
+            found: true,
+            path: Some("/nonexistent-wc-agy-bin".to_string()),
+            version: None,
+        };
+        doc.skills_gv.skill_spector = Some("spector.mjs".to_string());
+        doc.skills_gv.prompt_shield = Some("safe_read.py".to_string());
+
+        let (mode, se, pe, agy_ok, findings) =
+            run_external_gates_with_doctor(&doc, temp.path(), "demo-flow");
+        assert_eq!(mode, "builtin_only");
+        assert_eq!(se, None);
+        assert_eq!(pe, None);
+        assert!(!agy_ok);
+        let err_count = findings
+            .iter()
+            .filter(|f| f.rule_id == "EXTERNAL-SCANNER-ERROR")
+            .count();
+        assert_eq!(err_count, 3, "got {findings:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn external_gates_capture_spector_stdout_and_stderr_and_partial_scanner_mode(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let script = temp.path().join("fake-spector.mjs");
+        fs::write(
+            &script,
+            "process.stdout.write('out-msg'); process.stderr.write('err-msg'); process.exit(2);\n",
+        )?;
+        let real_doc = run_doctor();
+        if !real_doc.node.found {
+            return Ok(());
+        }
+        let mut doc = empty_doctor();
+        doc.node = real_doc.node;
+        doc.skills_gv.skill_spector = Some(script.to_string_lossy().to_string());
+        // prompt_shield discovered but python missing -> scanner_mode must stay builtin_only.
+        doc.skills_gv.prompt_shield = Some("safe_read.py".to_string());
+
+        let (mode, se, pe, _agy_ok, findings) =
+            run_external_gates_with_doctor(&doc, temp.path(), "demo-flow");
+        assert_eq!(mode, "builtin_only");
+        assert_eq!(se, Some(2));
+        assert_eq!(pe, None);
+        let spector_finding = findings
+            .iter()
+            .find(|f| f.rule_id == "SKILL-SPECTOR")
+            .ok_or("expected SKILL-SPECTOR finding")?;
+        assert!(
+            spector_finding.message.contains("out-msg")
+                && spector_finding.message.contains("err-msg"),
+            "expected both stdout and stderr, got {:?}",
+            spector_finding.message
+        );
+        Ok(())
+    }
 }
