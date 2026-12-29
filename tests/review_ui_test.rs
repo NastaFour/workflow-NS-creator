@@ -46,6 +46,7 @@ async fn review_ui_enforces_host_token_and_path_traversal_guards(
 
     let mut server = start_review_server(temp.path().to_path_buf(), sample_state(run_id)).await?;
     assert_eq!(server.addr.ip().to_string(), "127.0.0.1");
+    assert_ne!(server.token, server.artifact_token);
 
     let base = format!("http://127.0.0.1:{}", server.port);
     let client = reqwest::Client::builder().build()?;
@@ -62,6 +63,21 @@ async fn review_ui_enforces_host_token_and_path_traversal_guards(
         .await?;
     assert_eq!(bad_tok.status(), StatusCode::FORBIDDEN);
 
+    // Query token rejected on /__api/state -> 403
+    let query_state = client
+        .get(format!("{base}/__api/state?token={}", server.token))
+        .send()
+        .await?;
+    assert_eq!(query_state.status(), StatusCode::FORBIDDEN);
+
+    // Artifact token rejected on /__api/state -> 403
+    let art_tok_state = client
+        .get(format!("{base}/__api/state"))
+        .header("X-WC-Token", &server.artifact_token)
+        .send()
+        .await?;
+    assert_eq!(art_tok_state.status(), StatusCode::FORBIDDEN);
+
     // Mismatched Host header -> 403
     let bad_host = client
         .get(format!("{base}/__api/state"))
@@ -71,28 +87,92 @@ async fn review_ui_enforces_host_token_and_path_traversal_guards(
         .await?;
     assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
 
-    // Valid HTML page configures iframe sandbox="allow-scripts" without allow-same-origin.
+    // Valid HTML page configures iframe sandbox="allow-scripts" without allow-same-origin,
+    // strips ?token= from URL, uses artifactToken, and emits security headers.
     let html_resp = client.get(&server.review_url).send().await?;
     assert_eq!(html_resp.status(), StatusCode::OK);
+    assert_eq!(
+        html_resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some(
+            "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'"
+        )
+    );
+    assert_eq!(
+        html_resp
+            .headers()
+            .get("referrer-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        html_resp
+            .headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
     let html = html_resp.text().await?;
     assert!(html.contains("setAttribute(\"sandbox\", \"allow-scripts\")"));
     assert!(!html.contains("allow-same-origin"));
+    assert!(html.contains("history.replaceState(null, \"\", \"/__review\")"));
+    assert!(html.contains("artifactToken"));
 
-    // Valid state request -> 200
+    // Valid state request -> 200 and includes artifact_token DTO field
     let state_resp = client
         .get(format!("{base}/__api/state"))
         .header("X-WC-Token", &server.token)
         .send()
         .await?;
     assert_eq!(state_resp.status(), StatusCode::OK);
+    let state_json: serde_json::Value = state_resp.json().await?;
+    assert_eq!(
+        state_json.get("artifact_token").and_then(|v| v.as_str()),
+        Some(server.artifact_token.as_str())
+    );
 
-    // Valid artifact -> 200
-    let ok_art = client
+    // Master session token rejected on /__artifacts -> 403
+    let master_on_art = client
         .get(format!("{base}/__artifacts/cand-1/index.html"))
         .header("X-WC-Token", &server.token)
         .send()
         .await?;
+    assert_eq!(master_on_art.status(), StatusCode::FORBIDDEN);
+
+    let master_q_on_art = client
+        .get(format!(
+            "{base}/__artifacts/cand-1/index.html?token={}",
+            server.token
+        ))
+        .send()
+        .await?;
+    assert_eq!(master_q_on_art.status(), StatusCode::FORBIDDEN);
+
+    // Valid artifact with artifact_token -> 200 with sandbox CSP and Referrer-Policy
+    let ok_art = client
+        .get(format!("{base}/__artifacts/cand-1/index.html"))
+        .header("X-WC-Token", &server.artifact_token)
+        .send()
+        .await?;
     assert_eq!(ok_art.status(), StatusCode::OK);
+    assert_eq!(
+        ok_art
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some(
+            "sandbox allow-scripts; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+        )
+    );
+    assert_eq!(
+        ok_art
+            .headers()
+            .get("referrer-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
     assert!(ok_art.text().await?.contains("Preview OK"));
 
     // Path traversal -> 403 or 404 (never 200)
@@ -100,13 +180,42 @@ async fn review_ui_enforces_host_token_and_path_traversal_guards(
         .get(format!(
             "{base}/__artifacts/cand-1/%2e%2e/%2e%2e/outside-secret.txt"
         ))
-        .header("X-WC-Token", &server.token)
+        .header("X-WC-Token", &server.artifact_token)
         .send()
         .await?;
     assert!(matches!(
         trav.status(),
         StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
     ));
+
+    // Artifact token rejected on POST /__api/feedback -> 403
+    let art_tok_fb = client
+        .post(format!("{base}/__api/feedback"))
+        .header("X-WC-Token", &server.artifact_token)
+        .json(&json!({
+            "winner_id": "cand-1",
+            "feedback_scope": "workflow_rule",
+            "notes": "should fail",
+            "active_human_review_ms": 100,
+            "request_another_round": false
+        }))
+        .send()
+        .await?;
+    assert_eq!(art_tok_fb.status(), StatusCode::FORBIDDEN);
+
+    // Query ?token= rejected on POST /__api/feedback -> 403
+    let query_tok_fb = client
+        .post(format!("{base}/__api/feedback?token={}", server.token))
+        .json(&json!({
+            "winner_id": "cand-1",
+            "feedback_scope": "workflow_rule",
+            "notes": "should fail",
+            "active_human_review_ms": 100,
+            "request_another_round": false
+        }))
+        .send()
+        .await?;
+    assert_eq!(query_tok_fb.status(), StatusCode::FORBIDDEN);
 
     // Invalid feedback_scope -> 400
     let bad_fb = client
@@ -148,6 +257,43 @@ async fn review_ui_enforces_host_token_and_path_traversal_guards(
         let received = rx.await?;
         assert_eq!(received.winner_id, "cand-1");
     }
+
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn symlinked_candidate_root_escaping_candidates_dir_is_forbidden(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let run_id = "ui-symlink-run";
+    let candidates_dir = run_dir(temp.path(), run_id).join("candidates");
+    let outside_dir = temp.path().join("outside-cand");
+    fs::create_dir_all(&candidates_dir)?;
+    fs::create_dir_all(&outside_dir)?;
+    fs::write(outside_dir.join("secret.html"), "<h1>ESCAPED</h1>")?;
+
+    let link_path = candidates_dir.join("cand-1");
+    #[cfg(unix)]
+    let link_res = std::os::unix::fs::symlink(&outside_dir, &link_path);
+    #[cfg(windows)]
+    let link_res = std::os::windows::fs::symlink_dir(&outside_dir, &link_path);
+
+    if link_res.is_err() {
+        // Non-elevated Windows environments without Developer Mode deny symlink creation.
+        return Ok(());
+    }
+
+    let server = start_review_server(temp.path().to_path_buf(), sample_state(run_id)).await?;
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::builder().build()?;
+
+    let resp = client
+        .get(format!("{base}/__artifacts/cand-1/secret.html"))
+        .header("X-WC-Token", &server.artifact_token)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
     server.shutdown().await;
     Ok(())

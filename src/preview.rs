@@ -58,10 +58,32 @@ pub struct PreviewStateRecord {
 struct MutexLockRecord {
     mutex_name: String,
     run_id: String,
+    #[serde(default)]
+    nonce: String,
     pid: u32,
     process_creation_time: String,
     acquired_at_ms: i64,
     ttl_ms: u64,
+}
+
+fn generate_nonce() -> Result<String, PreviewError> {
+    let mut buf = [0u8; 16];
+    getrandom::getrandom(&mut buf)
+        .map_err(|err| PreviewError::Io(std::io::Error::other(format!("csprng error: {err}"))))?;
+    Ok(hex::encode(buf))
+}
+
+fn is_lock_expired(acquired_at_ms: i64, ttl_ms: u64, now: i64) -> bool {
+    let elapsed = (i128::from(now) - i128::from(acquired_at_ms)).max(0) as u128;
+    elapsed > u128::from(ttl_ms)
+}
+
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 /// Removes sensitive API/cloud credential variables while keeping OS runtime
@@ -135,19 +157,15 @@ pub fn parse_launch_cmd(cmd: &str, port: u16) -> Result<(String, Vec<String>), P
 }
 
 #[cfg(windows)]
-fn query_win32_process_times(pid: u32) -> Option<(u64, u64)> {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
+fn query_win32_creation_time_from_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
 
-    // SAFETY: OpenProcess returns a handle owned by this function or null on failure.
-    // All FILETIME out-pointers are valid stack allocations and the handle is always closed.
+    // SAFETY: Caller guarantees `handle` is a valid process handle with query access.
+    // All FILETIME out-pointers are valid stack allocations.
     unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return None;
-        }
         let mut creation = FILETIME {
             dwLowDateTime: 0,
             dwHighDateTime: 0,
@@ -165,20 +183,35 @@ fn query_win32_process_times(pid: u32) -> Option<(u64, u64)> {
             dwHighDateTime: 0,
         };
         let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
-        CloseHandle(handle);
         if ok == 0 {
             return None;
         }
-        let c = ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
-        let e = ((exit.dwHighDateTime as u64) << 32) | (exit.dwLowDateTime as u64);
-        Some((c, e))
+        Some(((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
+    }
+}
+
+#[cfg(windows)]
+fn query_win32_process_creation_time(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    // SAFETY: OpenProcess returns a handle owned by this function or null on failure.
+    // The handle is always closed before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let created = query_win32_creation_time_from_handle(handle);
+        CloseHandle(handle);
+        created
     }
 }
 
 pub fn process_creation_time(pid: u32) -> Option<String> {
     #[cfg(windows)]
     {
-        query_win32_process_times(pid).map(|(created, _)| created.to_string())
+        query_win32_process_creation_time(pid).map(|created| created.to_string())
     }
     #[cfg(target_os = "linux")]
     {
@@ -214,9 +247,31 @@ pub fn process_creation_time(pid: u32) -> Option<String> {
 pub fn is_process_alive_with_creation_time(pid: u32, expected_creation_time: &str) -> bool {
     #[cfg(windows)]
     {
-        match query_win32_process_times(pid) {
-            Some((created, exit)) => exit == 0 && created.to_string() == expected_creation_time,
-            None => false,
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE,
+        };
+
+        // SAFETY: Handle is checked against null before querying times, waiting 0ms, and closing.
+        unsafe {
+            let handle = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            );
+            if handle.is_null() {
+                return false;
+            }
+            let alive = match query_win32_creation_time_from_handle(handle) {
+                Some(created) => {
+                    created.to_string() == expected_creation_time
+                        && WaitForSingleObject(handle, 0) == WAIT_TIMEOUT
+                }
+                None => false,
+            };
+            CloseHandle(handle);
+            alive
         }
     }
     #[cfg(not(windows))]
@@ -229,34 +284,124 @@ pub fn is_process_alive_with_creation_time(pid: u32, expected_creation_time: &st
 }
 
 #[cfg(windows)]
-fn terminate_pid_best_effort(pid: u32) {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+fn terminate_pid_best_effort(pid: u32, expected_creation_time: &str) -> Result<bool, PreviewError> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
 
-    if pid == std::process::id() {
-        return;
+    if pid == 0 || pid == std::process::id() {
+        return Ok(false);
     }
-    // SAFETY: Valid handle checked against 0 before calling TerminateProcess and CloseHandle.
+    // SAFETY: Single handle opened with query/terminate/synchronize rights, verified against null,
+    // inspected for creation time and liveness on the same handle, terminated, awaited, and closed.
     unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if !handle.is_null() {
-            let _ = TerminateProcess(handle, 1);
+        let handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
+        if handle.is_null() {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                return Ok(false);
+            }
+            return Err(PreviewError::Io(err));
+        }
+
+        let Some(created) = query_win32_creation_time_from_handle(handle) else {
+            let still_alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
             CloseHandle(handle);
+            return if still_alive {
+                Err(PreviewError::Io(std::io::Error::other(format!(
+                    "failed to verify creation time for pid {pid}"
+                ))))
+            } else {
+                Ok(false)
+            };
+        };
+
+        if created.to_string() != expected_creation_time {
+            CloseHandle(handle);
+            return Ok(false);
+        }
+
+        if WaitForSingleObject(handle, 0) != WAIT_TIMEOUT {
+            CloseHandle(handle);
+            return Ok(false);
+        }
+
+        let term_ok = TerminateProcess(handle, 1);
+        if term_ok == 0 {
+            let err = std::io::Error::last_os_error();
+            let already_exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+            CloseHandle(handle);
+            return if already_exited {
+                Ok(true)
+            } else {
+                Err(PreviewError::Io(err))
+            };
+        }
+
+        let wait_res = WaitForSingleObject(handle, 2000);
+        CloseHandle(handle);
+        if wait_res == WAIT_OBJECT_0 {
+            Ok(true)
+        } else {
+            Err(PreviewError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("process {pid} did not terminate within 2000ms"),
+            )))
         }
     }
 }
 
 #[cfg(unix)]
-fn terminate_pid_best_effort(pid: u32) {
-    if pid == std::process::id() {
-        return;
+fn terminate_pid_best_effort(pid: u32, expected_creation_time: &str) -> Result<bool, PreviewError> {
+    if pid == 0 || pid > i32::MAX as u32 || pid == std::process::id() {
+        return Ok(false);
     }
-    // SAFETY: Standard POSIX kill signaling a verified PID.
+    if !is_process_alive_with_creation_time(pid, expected_creation_time) {
+        return Ok(false);
+    }
+    // SAFETY: Standard POSIX kill signaling a PID verified to fit in i32 and match creation time.
     unsafe {
-        let _ = libc::kill(pid as i32, libc::SIGTERM);
-        std::thread::sleep(Duration::from_millis(100));
-        let _ = libc::kill(pid as i32, libc::SIGKILL);
+        if libc::kill(pid as i32, libc::SIGTERM) != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(false);
+            }
+            return Err(PreviewError::Io(err));
+        }
     }
+    std::thread::sleep(Duration::from_millis(100));
+    if !is_process_alive_with_creation_time(pid, expected_creation_time) {
+        return Ok(true);
+    }
+    // SAFETY: Creation time was re-verified immediately prior to SIGKILL.
+    unsafe {
+        if libc::kill(pid as i32, libc::SIGKILL) != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(true);
+            }
+            return Err(PreviewError::Io(err));
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if !is_process_alive_with_creation_time(pid, expected_creation_time) {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(PreviewError::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("process {pid} did not terminate within 2000ms"),
+    )))
 }
 
 pub struct ContainedChild {
@@ -278,8 +423,8 @@ impl ContainedChild {
         cmd.args(args)
             .current_dir(workdir)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .env_clear()
             .envs(scrub_secret_env_vars(std::env::vars()));
 
@@ -289,11 +434,19 @@ impl ContainedChild {
             cmd.process_group(0);
         }
 
-        let child = cmd.spawn()?;
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut child = cmd.spawn()?;
 
         #[cfg(windows)]
         let job_handle = if kill_on_cleanup {
-            create_kill_on_close_job(&child)?
+            match create_kill_on_close_job(&child) {
+                Ok(h) => h,
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(err);
+                }
+            }
         } else {
             0
         };
@@ -439,13 +592,10 @@ pub fn reap_stale_lease(appdata_dir: &Path, run_id: &str) -> Result<bool, Previe
         return Ok(false);
     }
     let raw = fs::read_to_string(&path)?;
-    let mut reaped = false;
-    if let Ok(lease) = serde_json::from_str::<PreviewLease>(&raw) {
-        if is_process_alive_with_creation_time(lease.pid, &lease.process_creation_time) {
-            terminate_pid_best_effort(lease.pid);
-            reaped = true;
-        }
-    }
+    let reaped = match serde_json::from_str::<PreviewLease>(&raw) {
+        Ok(lease) => terminate_pid_best_effort(lease.pid, &lease.process_creation_time)?,
+        Err(_) => false,
+    };
     let _ = fs::remove_file(&path);
     Ok(reaped)
 }
@@ -567,6 +717,7 @@ pub struct AdvisoryMutex {
     lock_path: PathBuf,
     pid: u32,
     run_id: String,
+    nonce: String,
     released: bool,
 }
 
@@ -592,9 +743,11 @@ impl AdvisoryMutex {
         fs::create_dir_all(&locks_dir)?;
         let lock_path = locks_dir.join(format!("{mutex_name}.lock.json"));
         let pid = std::process::id();
+        let nonce = generate_nonce()?;
         let record = MutexLockRecord {
             mutex_name: mutex_name.to_string(),
             run_id: run_id.to_string(),
+            nonce: nonce.clone(),
             pid,
             process_creation_time: process_creation_time(pid).unwrap_or_else(|| "unknown".into()),
             acquired_at_ms: now_ms(),
@@ -602,26 +755,52 @@ impl AdvisoryMutex {
         };
         let body = serde_json::to_string_pretty(&record)? + "\n";
 
-        for attempt in 0..2 {
-            match OpenOptions::new()
+        let tmp_path = locks_dir.join(format!(".{mutex_name}.{pid}.{nonce}.tmp"));
+        let _tmp_guard = RemoveOnDrop(tmp_path.clone());
+        {
+            let mut tmp_file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    f.write_all(body.as_bytes())?;
+                .open(&tmp_path)?;
+            tmp_file.write_all(body.as_bytes())?;
+            tmp_file.sync_all()?;
+        }
+
+        for attempt in 0..3 {
+            match fs::hard_link(&tmp_path, &lock_path) {
+                Ok(()) => {
                     return Ok(Self {
                         lock_path,
                         pid,
                         run_id: run_id.to_string(),
+                        nonce,
                         released: false,
                     });
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let raw = fs::read_to_string(&lock_path).unwrap_or_default();
-                    if let Ok(existing) = serde_json::from_str::<MutexLockRecord>(&raw) {
-                        let expired = now_ms().saturating_sub(existing.acquired_at_ms)
-                            > existing.ttl_ms as i64;
+                    let mut parsed_existing: Option<MutexLockRecord> = None;
+                    for retry in 0..5 {
+                        match fs::read_to_string(&lock_path) {
+                            Ok(raw) if !raw.trim().is_empty() => {
+                                if let Ok(existing) = serde_json::from_str::<MutexLockRecord>(&raw)
+                                {
+                                    parsed_existing = Some(existing);
+                                    break;
+                                }
+                            }
+                            Err(read_err) if read_err.kind() == std::io::ErrorKind::NotFound => {
+                                break;
+                            }
+                            _ => {}
+                        }
+                        if retry < 4 {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+
+                    if let Some(existing) = parsed_existing {
+                        let expired =
+                            is_lock_expired(existing.acquired_at_ms, existing.ttl_ms, now_ms());
                         let alive = is_process_alive_with_creation_time(
                             existing.pid,
                             &existing.process_creation_time,
@@ -633,8 +812,16 @@ impl AdvisoryMutex {
                             });
                         }
                     }
-                    if attempt == 0 {
-                        let _ = fs::remove_file(&lock_path);
+
+                    if attempt < 2 {
+                        if lock_path.exists() {
+                            let stale_nonce = generate_nonce()?;
+                            let stale_path =
+                                locks_dir.join(format!(".{mutex_name}.stale.{pid}.{stale_nonce}"));
+                            if fs::rename(&lock_path, &stale_path).is_ok() {
+                                let _ = fs::remove_file(&stale_path);
+                            }
+                        }
                         continue;
                     }
                     return Err(PreviewError::MutexBusy {
@@ -663,7 +850,7 @@ impl AdvisoryMutex {
         self.released = true;
         if let Ok(raw) = fs::read_to_string(&self.lock_path) {
             if let Ok(rec) = serde_json::from_str::<MutexLockRecord>(&raw) {
-                if rec.pid == self.pid && rec.run_id == self.run_id {
+                if rec.nonce == self.nonce && rec.pid == self.pid && rec.run_id == self.run_id {
                     let _ = fs::remove_file(&self.lock_path);
                 }
             }

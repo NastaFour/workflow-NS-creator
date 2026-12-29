@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use workflow_creator::preview::{
-    allocate_ephemeral_port, capture_log_watermarks, process_creation_time, read_log_deltas,
-    reap_stale_lease, scrub_secret_env_vars, write_lease, AdvisoryMutex, ContainedChild,
-    PreviewError,
+    allocate_ephemeral_port, capture_log_watermarks, is_process_alive_with_creation_time,
+    process_creation_time, read_log_deltas, reap_stale_lease, scrub_secret_env_vars, write_lease,
+    AdvisoryMutex, ContainedChild, PreviewError,
 };
 use workflow_creator::schema::PreviewLease;
 use workflow_creator::state::{now_ms, run_dir};
@@ -71,14 +72,16 @@ fn advisory_mutex_enforces_contention_and_reaps_stale_lock(
     assert!(matches!(busy, Err(PreviewError::MutexBusy { .. })));
     guard.release();
 
-    // Write a stale lock owned by a dead PID.
+    // Write a stale lock owned by a dead PID with a nonce.
     let locks_dir = temp.path().join("WorkflowCreator").join("locks");
     fs::create_dir_all(&locks_dir)?;
+    let lock_file = locks_dir.join("test-mutex.lock.json");
     fs::write(
-        locks_dir.join("test-mutex.lock.json"),
+        &lock_file,
         serde_json::json!({
             "mutex_name": "test-mutex",
             "run_id": "stale-run",
+            "nonce": "00112233445566778899aabbccddeeff",
             "pid": 999999,
             "process_creation_time": "0",
             "acquired_at_ms": now_ms(),
@@ -87,7 +90,73 @@ fn advisory_mutex_enforces_contention_and_reaps_stale_lock(
         .to_string(),
     )?;
     let recovered = AdvisoryMutex::acquire(temp.path(), "test-mutex", "run-c", 60)?;
+    let live_raw = fs::read_to_string(&lock_file)?;
+    let live_json: serde_json::Value = serde_json::from_str(&live_raw)?;
+    let live_nonce = live_json
+        .get("nonce")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    assert!(!live_nonce.is_empty());
+    assert_ne!(live_nonce, "00112233445566778899aabbccddeeff");
     recovered.release();
+
+    // Very large TTL (u64::MAX) must NOT wrap as negative i64 and falsely expire.
+    let self_pid = std::process::id();
+    let self_ctime = process_creation_time(self_pid).ok_or("missing self creation time")?;
+    fs::write(
+        &lock_file,
+        serde_json::json!({
+            "mutex_name": "test-mutex",
+            "run_id": "live-max-ttl",
+            "nonce": "ffeeddccbbaa99887766554433221100",
+            "pid": self_pid,
+            "process_creation_time": self_ctime,
+            "acquired_at_ms": now_ms(),
+            "ttl_ms": u64::MAX
+        })
+        .to_string(),
+    )?;
+    let busy_max_ttl = AdvisoryMutex::acquire(temp.path(), "test-mutex", "run-d", 60);
+    assert!(matches!(busy_max_ttl, Err(PreviewError::MutexBusy { .. })));
+    let _ = fs::remove_file(&lock_file);
+    Ok(())
+}
+
+#[test]
+fn advisory_mutex_concurrent_threads_allow_exactly_one_winner(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = Arc::new(temp.path().to_path_buf());
+    let thread_count = 8usize;
+    let barrier = Arc::new(Barrier::new(thread_count));
+    let mut handles = Vec::with_capacity(thread_count);
+
+    for idx in 0..thread_count {
+        let root = Arc::clone(&root);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let run_id = format!("race-run-{idx}");
+            match AdvisoryMutex::acquire(&root, "race-mutex", &run_id, 60) {
+                Ok(guard) => {
+                    // Hold briefly so contenders observe the active lock.
+                    std::thread::sleep(Duration::from_millis(80));
+                    guard.release();
+                    true
+                }
+                Err(PreviewError::MutexBusy { .. }) => false,
+                Err(_) => false,
+            }
+        }));
+    }
+
+    let mut winners = 0usize;
+    for handle in handles {
+        if handle.join().map_err(|_| "worker thread panicked")? {
+            winners += 1;
+        }
+    }
+    assert_eq!(winners, 1, "expected exactly 1 concurrent mutex winner");
     Ok(())
 }
 
@@ -170,7 +239,7 @@ fn kill_on_cleanup_false_leaves_process_alive_and_reap_cleans_lease(
     let lease = PreviewLease {
         run_id: "lease-run".to_string(),
         pid,
-        process_creation_time: creation_time,
+        process_creation_time: creation_time.clone(),
         port: 0,
         ttl_ms: 15_000,
         started_at_ms: now_ms(),
@@ -178,6 +247,7 @@ fn kill_on_cleanup_false_leaves_process_alive_and_reap_cleans_lease(
     write_lease(temp.path(), &lease)?;
     let reaped = reap_stale_lease(temp.path(), "lease-run")?;
     assert!(reaped);
+    assert!(!is_process_alive_with_creation_time(pid, &creation_time));
     assert!(!run_dir(temp.path(), "lease-run")
         .join(".preview-lease.json")
         .exists());

@@ -42,11 +42,19 @@ pub struct ReviewStatePayload {
     pub diagnostic_enabled: bool,
 }
 
+#[derive(Serialize)]
+struct ReviewStateResponse<'a> {
+    #[serde(flatten)]
+    state: &'a ReviewStatePayload,
+    artifact_token: &'a str,
+}
+
 #[derive(Clone)]
 struct SharedReviewState {
     appdata_dir: PathBuf,
     expected_host: String,
     token: String,
+    artifact_token: String,
     payload: Arc<ReviewStatePayload>,
     feedback_tx: Arc<Mutex<Option<oneshot::Sender<FeedbackSubmission>>>>,
 }
@@ -55,6 +63,7 @@ pub struct RunningReviewServer {
     pub addr: SocketAddr,
     pub port: u16,
     pub token: String,
+    pub artifact_token: String,
     pub review_url: String,
     pub shutdown_tx: Option<oneshot::Sender<()>>,
     pub feedback_rx: Option<oneshot::Receiver<FeedbackSubmission>>,
@@ -87,11 +96,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn authorize_request(
-    shared: &SharedReviewState,
-    headers: &HeaderMap,
-    query: &HashMap<String, String>,
-) -> Result<(), StatusCode> {
+fn check_host(shared: &SharedReviewState, headers: &HeaderMap) -> Result<(), StatusCode> {
     let host_ok = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -100,14 +105,36 @@ fn authorize_request(
     if !host_ok {
         return Err(StatusCode::FORBIDDEN);
     }
+    Ok(())
+}
 
-    let provided = headers
-        .get("x-wc-token")
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| query.get("token").map(String::as_str));
-
+fn authorize_header_only(
+    shared: &SharedReviewState,
+    headers: &HeaderMap,
+    expected_token: &str,
+) -> Result<(), StatusCode> {
+    check_host(shared, headers)?;
+    let provided = headers.get("x-wc-token").and_then(|v| v.to_str().ok());
     match provided {
-        Some(tok) if constant_time_eq(tok.as_bytes(), shared.token.as_bytes()) => Ok(()),
+        Some(tok) if constant_time_eq(tok.as_bytes(), expected_token.as_bytes()) => Ok(()),
+        _ => Err(StatusCode::FORBIDDEN),
+    }
+}
+
+fn authorize_header_or_query(
+    shared: &SharedReviewState,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+    expected_token: &str,
+) -> Result<(), StatusCode> {
+    check_host(shared, headers)?;
+    let provided = if let Some(hdr) = headers.get("x-wc-token") {
+        hdr.to_str().ok()
+    } else {
+        query.get("token").map(String::as_str)
+    };
+    match provided {
+        Some(tok) if constant_time_eq(tok.as_bytes(), expected_token.as_bytes()) => Ok(()),
         _ => Err(StatusCode::FORBIDDEN),
     }
 }
@@ -157,7 +184,7 @@ async fn handle_review_page(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(code) = authorize_request(&shared, &headers, &query) {
+    if let Err(code) = authorize_header_or_query(&shared, &headers, &query, &shared.token) {
         return code.into_response();
     }
     let mut resp = Html(REVIEW_HTML).into_response();
@@ -167,20 +194,36 @@ async fn handle_review_page(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'",
+        ),
+    );
+    resp.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp.headers_mut()
+        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     resp
 }
 
-async fn handle_state(
-    State(shared): State<SharedReviewState>,
-    headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
-) -> Response {
-    if let Err(code) = authorize_request(&shared, &headers, &query) {
+async fn handle_state(State(shared): State<SharedReviewState>, headers: HeaderMap) -> Response {
+    if let Err(code) = authorize_header_only(&shared, &headers, &shared.token) {
         return code.into_response();
     }
-    let mut resp = Json((*shared.payload).clone()).into_response();
+    let dto = ReviewStateResponse {
+        state: shared.payload.as_ref(),
+        artifact_token: &shared.artifact_token,
+    };
+    let mut resp = Json(dto).into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     resp
 }
 
@@ -190,19 +233,25 @@ async fn handle_artifact(
     Query(query): Query<HashMap<String, String>>,
     AxumPath((candidate_id, rel_path)): AxumPath<(String, String)>,
 ) -> Response {
-    if let Err(code) = authorize_request(&shared, &headers, &query) {
+    if let Err(code) = authorize_header_or_query(&shared, &headers, &query, &shared.artifact_token)
+    {
         return code.into_response();
     }
     if !is_valid_candidate_id(&candidate_id) || !is_safe_relative_path(&rel_path) {
         return StatusCode::FORBIDDEN.into_response();
     }
 
-    let cand_root = run_dir(&shared.appdata_dir, &shared.payload.run_id)
-        .join("candidates")
-        .join(&candidate_id);
+    let candidates_dir = run_dir(&shared.appdata_dir, &shared.payload.run_id).join("candidates");
+    let Ok(canon_candidates) = fs::canonicalize(&candidates_dir) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let cand_root = candidates_dir.join(&candidate_id);
     let Ok(canon_root) = fs::canonicalize(&cand_root) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if !canon_root.starts_with(&canon_candidates) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let joined = canon_root.join(&rel_path);
     let Ok(canon_target) = fs::canonicalize(&joined) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -224,6 +273,16 @@ async fn handle_artifact(
     );
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "sandbox allow-scripts; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
+        ),
+    );
+    resp.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     resp
 }
 
@@ -269,10 +328,9 @@ fn validate_feedback(sub: &FeedbackSubmission) -> bool {
 async fn handle_feedback(
     State(shared): State<SharedReviewState>,
     headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
     Json(submission): Json<FeedbackSubmission>,
 ) -> Response {
-    if let Err(code) = authorize_request(&shared, &headers, &query) {
+    if let Err(code) = authorize_header_only(&shared, &headers, &shared.token) {
         return code.into_response();
     }
     if !validate_feedback(&submission) {
@@ -303,6 +361,7 @@ pub async fn start_review_server(
         )));
     }
     let token = generate_session_token()?;
+    let artifact_token = generate_session_token()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let port = addr.port();
@@ -316,6 +375,7 @@ pub async fn start_review_server(
         appdata_dir,
         expected_host,
         token: token.clone(),
+        artifact_token: artifact_token.clone(),
         payload: Arc::new(state),
         feedback_tx: Arc::new(Mutex::new(Some(feedback_tx))),
     };
@@ -339,6 +399,7 @@ pub async fn start_review_server(
         addr,
         port,
         token,
+        artifact_token,
         review_url,
         shutdown_tx: Some(shutdown_tx),
         feedback_rx: Some(feedback_rx),

@@ -360,15 +360,30 @@ fn extract_non_echo_coordinates(stdout: &str) -> Vec<String> {
 
 /// Runs `NastaFour/prompt-shield` (`safe_read.py`) with maximum default paranoia dials.
 pub fn run_prompt_shield_scan(target: &Path) -> PromptShieldVerdict {
-    let doc = run_doctor();
-    if !doc.python.found {
+    let target_str = target.to_string_lossy();
+    if target_str.trim().is_empty() {
+        return PromptShieldVerdict::Quarantined {
+            exit_code: 2,
+            coordinates: vec!["empty-target".to_string()],
+        };
+    }
+
+    let python = {
+        let p = probe_command("python", "--version");
+        if p.found {
+            p
+        } else {
+            probe_command("python3", "--version")
+        }
+    };
+    if !python.found {
         return PromptShieldVerdict::Unavailable {
             warning:
                 "Python is not available; explicit user opt-in required before reading untrusted inputs."
                     .to_string(),
         };
     }
-    let Some(shield_path) = doc.skills_gv.prompt_shield else {
+    let Some(shield_path) = find_skill_script("03-ai-ml", "prompt-shield", "safe_read.py") else {
         return PromptShieldVerdict::Unavailable {
             warning:
                 "NastaFour/prompt-shield (safe_read.py) was not found; explicit user opt-in required before reading untrusted inputs."
@@ -376,31 +391,40 @@ pub fn run_prompt_shield_scan(target: &Path) -> PromptShieldVerdict {
         };
     };
 
-    let py_exe = doc.python.path.as_deref().unwrap_or("python");
-    let target_str = target.to_string_lossy();
+    let py_exe = python.path.as_deref().unwrap_or("python");
     match Command::new(py_exe)
         .args([
             shield_path.as_str(),
-            target_str.as_ref(),
             "--paranoia",
             "9",
             "--decode-depth",
             "8",
             "--quarantine-strictness",
             "10",
+            "--",
+            target_str.as_ref(),
         ])
         .output()
     {
         Ok(out) => {
             let code = out.status.code().unwrap_or(1);
+            let stdout = String::from_utf8_lossy(&out.stdout);
             if code == 0 {
-                PromptShieldVerdict::Clean
-            } else {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                PromptShieldVerdict::Quarantined {
-                    exit_code: code,
-                    coordinates: extract_non_echo_coordinates(&stdout),
+                let is_clean = serde_json::from_str::<Value>(&stdout)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("verdict")
+                            .and_then(Value::as_str)
+                            .map(|s| s == "CLEAN")
+                    })
+                    .unwrap_or(false);
+                if is_clean {
+                    return PromptShieldVerdict::Clean;
                 }
+            }
+            PromptShieldVerdict::Quarantined {
+                exit_code: code,
+                coordinates: extract_non_echo_coordinates(&stdout),
             }
         }
         Err(err) => PromptShieldVerdict::Unavailable {
@@ -852,4 +876,19 @@ pub fn compile_step(
             "previous_payload": resume
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_shield_rejects_empty_and_whitespace_targets() {
+        let expected = PromptShieldVerdict::Quarantined {
+            exit_code: 2,
+            coordinates: vec!["empty-target".to_string()],
+        };
+        assert_eq!(run_prompt_shield_scan(Path::new("")), expected);
+        assert_eq!(run_prompt_shield_scan(Path::new("   \t\n  ")), expected);
+    }
 }

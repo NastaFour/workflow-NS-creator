@@ -350,6 +350,10 @@
   <script>
     const params = new URLSearchParams(window.location.search);
     const token = params.get("token") || "";
+    if (params.has("token")) {
+      window.history.replaceState(null, "", "/__review");
+    }
+    let artifactToken = "";
     const startedAt = Date.now();
     let selectedWinner = "";
 
@@ -391,7 +395,7 @@
         card.appendChild(head);
 
         const firstArtifact = (item.artifacts || [])[0];
-        if (firstArtifact) {
+        if (firstArtifact && artifactToken) {
           const frame = document.createElement("iframe");
           frame.className = "preview-frame";
           frame.setAttribute("sandbox", "allow-scripts");
@@ -401,7 +405,7 @@
             .split("/")
             .map(encodeURIComponent)
             .join("/");
-          frame.src = `/__artifacts/${encodeURIComponent(item.candidate_id)}/${safeArt}?token=${encodeURIComponent(token)}`;
+          frame.src = `/__artifacts/${encodeURIComponent(item.candidate_id)}/${safeArt}?token=${encodeURIComponent(artifactToken)}`;
           card.appendChild(frame);
         } else {
           card.appendChild(el("div", "empty-preview", "No preview artifact attached."));
@@ -445,6 +449,7 @@
         return;
       }
       const data = await res.json();
+      artifactToken = data.artifact_token || "";
       runMeta.textContent = `run: ${data.run_id}`;
       etaPill.textContent = `ETA: ${data.eta.compute_min_secs}-${data.eta.compute_max_secs}s · ${data.eta.expected_checkpoints}`;
       renderFinalists(data.finalists || []);
