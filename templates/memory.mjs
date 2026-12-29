@@ -22,7 +22,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, platform } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SCHEMA_VERSION = "1.0";
@@ -38,7 +38,25 @@ const VALID_SCOPES = new Set(["workflow", "personal"]);
 const TOKEN_GROUP_NOUN = ["instructions", "rules", "prompt", "directives", "policy"];
 const TOKEN_GROUP_TARGET = ["ssh", "env", "secret", "password", "token", "keychain"];
 
-const BIDI_OR_TAG_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/;
+const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const WINDOWS_RESERVED_SLUGS = new Set([
+  "con", "prn", "aux", "nul",
+  "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+  "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+]);
+
+function isValidSlug(slug) {
+  return (
+    typeof slug === "string" &&
+    slug.length >= 1 &&
+    slug.length <= 64 &&
+    SLUG_RE.test(slug) &&
+    !WINDOWS_RESERVED_SLUGS.has(slug)
+  );
+}
+
+const BIDI_OR_TAG_RE =
+  /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFE00-\uFE0F\uFEFF\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/u;
 
 export function resolveOsAppdataDir(env = process.env, plat = platform(), home = homedir()) {
   if (env.WC_APPDATA_DIR && env.WC_APPDATA_DIR.trim()) {
@@ -102,23 +120,70 @@ function hasEngramCli(localOnly) {
   return !check.error && check.status === 0;
 }
 
+function readPluginSlug(pluginJsonPath) {
+  if (!existsSync(pluginJsonPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(pluginJsonPath, "utf8"));
+    const candidate = typeof parsed.name === "string" ? parsed.name.trim() : "";
+    return isValidSlug(candidate) ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
+function readSkillFrontmatterName(skillDir) {
+  const skillMd = join(skillDir, "SKILL.md");
+  if (!existsSync(skillMd)) return null;
+  try {
+    const raw = readFileSync(skillMd, "utf8");
+    const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    if (!match) return null;
+    const nameLine = match[1].match(/^name:\s*["']?([^"'\r\n]+?)["']?\s*$/m);
+    return nameLine ? nameLine[1].trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 function findBundlePaths(explicitRoot, explicitConfig) {
   const scriptDir = dirname(fileURLToPath(import.meta.url));
-  // Expected installed layout: <root>/skills/<slug>/scripts/_kernel/memory.mjs
+  // Expected layouts:
+  //   plugin-mode: <root>/skills/<slug>/scripts/_kernel/memory.mjs
+  //   skill-mode:  <host>/<slug>/scripts/_kernel/memory.mjs
   const inferredSkillDir = resolve(scriptDir, "..", "..");
   const inferredRoot = resolve(inferredSkillDir, "..", "..");
-  const root = explicitRoot ? resolve(explicitRoot) : inferredRoot;
 
-  let slug = "workflow";
-  const pluginJson = join(root, "plugin.json");
-  if (existsSync(pluginJson)) {
-    try {
-      const parsed = JSON.parse(readFileSync(pluginJson, "utf8"));
-      if (typeof parsed.name === "string" && parsed.name.trim()) slug = parsed.name.trim();
-    } catch {
-      // Keep default slug.
+  let root;
+  let slug = null;
+  if (explicitRoot) {
+    root = resolve(explicitRoot);
+    const rootPluginJson = join(root, "plugin.json");
+    if (existsSync(rootPluginJson)) {
+      slug = readPluginSlug(rootPluginJson);
+    } else {
+      const fmName = readSkillFrontmatterName(root);
+      const dirName = basename(root);
+      if (isValidSlug(fmName)) slug = fmName;
+      else if (isValidSlug(dirName)) slug = dirName;
+    }
+  } else {
+    const skillPluginJson = join(inferredSkillDir, "plugin.json");
+    const rootPluginJson = join(inferredRoot, "plugin.json");
+    if (existsSync(skillPluginJson)) {
+      root = inferredSkillDir;
+      slug = readPluginSlug(skillPluginJson);
+    } else if (existsSync(rootPluginJson)) {
+      root = inferredRoot;
+      slug = readPluginSlug(rootPluginJson);
+    } else {
+      root = inferredSkillDir;
+      const fmName = readSkillFrontmatterName(inferredSkillDir);
+      const dirName = basename(inferredSkillDir);
+      if (isValidSlug(fmName)) slug = fmName;
+      else if (isValidSlug(dirName)) slug = dirName;
     }
   }
+  if (!slug) slug = "workflow";
 
   let configPath;
   if (explicitConfig) {
@@ -346,7 +411,9 @@ function cmdSave(paths, config, args) {
   if (!VALID_LAYERS.has(layer)) throw new Error(`Invalid --layer: ${layer}`);
   if (!VALID_SCOPES.has(scope)) throw new Error(`Invalid --scope: ${scope}`);
 
-  const unsafeReason = detectUnsafeText(`${title}\n${content}\n${motifTags.join(" ")}`);
+  const unsafeReason = detectUnsafeText(
+    `${topicKey}\n${title}\n${content}\n${motifTags.join(" ")}\n${runId}\n${sha}`,
+  );
   if (unsafeReason) {
     const err = new Error(`SECURITY_BLOCKED: observation rejected (${unsafeReason})`);
     err.exitCode = 3;

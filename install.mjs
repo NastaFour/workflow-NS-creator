@@ -17,16 +17,33 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, platform } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const RECEIPT_FILENAME = ".install-receipt.json";
+const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const WINDOWS_RESERVED_SLUGS = new Set([
+  "con", "prn", "aux", "nul",
+  "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+  "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+]);
 const isWindows = platform() === "win32";
+
+export function isValidSlug(slug) {
+  return (
+    typeof slug === "string" &&
+    slug.length >= 1 &&
+    slug.length <= 64 &&
+    SLUG_RE.test(slug) &&
+    !WINDOWS_RESERVED_SLUGS.has(slug)
+  );
+}
 
 export const AGENT_TARGETS = [
   {
@@ -137,6 +154,9 @@ export function discoverBundle(bundleRoot) {
   if (!slug) {
     throw new Error(`Could not determine bundle slug from ${bundleRoot}`);
   }
+  if (!isValidSlug(slug)) {
+    throw new Error(`Invalid bundle slug: ${slug}`);
+  }
   const skillSrc = join(skillsDir, slug);
   return { bundleRoot, slug, skillSrc };
 }
@@ -154,6 +174,9 @@ function saveReceipt(receiptPath, receipt) {
 }
 
 function receiptFilePath(receiptRoot, slug) {
+  if (!isValidSlug(slug)) {
+    throw new Error(`Invalid bundle slug: ${slug}`);
+  }
   return join(receiptRoot, `.install-receipt.${slug}.json`);
 }
 
@@ -163,6 +186,75 @@ function lstatOrNull(p) {
   } catch {
     return null;
   }
+}
+
+function isPathInsideDir(candidatePath, rootDir) {
+  const resolvedRoot = resolve(rootDir);
+  const resolvedCandidate = resolve(candidatePath);
+  const rel = relative(resolvedRoot, resolvedCandidate);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function getAllowedInstallRoots(target, home) {
+  if (target) {
+    return [
+      target,
+      ...AGENT_TARGETS.map((agent) => agent.projectSkillsDir(target)),
+    ];
+  }
+  return AGENT_TARGETS.map((agent) => agent.globalSkillsDir(home));
+}
+
+function isAllowedUninstallPath(entryPath, allowedRoots) {
+  if (typeof entryPath !== "string" || !entryPath.trim() || entryPath.includes("\0")) {
+    return false;
+  }
+  const resolvedEntry = resolve(entryPath);
+  return allowedRoots.some((root) => {
+    if (!isPathInsideDir(resolvedEntry, root)) return false;
+    const resolvedRoot = resolve(root);
+    const parentDir = dirname(resolvedEntry);
+    if (existsSync(resolvedRoot) && existsSync(parentDir)) {
+      try {
+        const realRoot = realpathSync(resolvedRoot);
+        const realParent = realpathSync(parentDir);
+        const realRel = relative(realRoot, realParent);
+        if (realRel.startsWith("..") || isAbsolute(realRel)) return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+function prepareCopyDestDir(destDir, ownedPaths) {
+  const existing = lstatOrNull(destDir);
+  if (existing && existing.isSymbolicLink()) {
+    if (ownedPaths.has(destDir)) {
+      rmSync(destDir, { recursive: true, force: true });
+    } else {
+      throw new Error(`Refusing to overwrite unowned symlink: ${destDir}`);
+    }
+  }
+}
+
+function safeCopyFile(src, dest, ownedEntries, ownedPaths) {
+  const existing = lstatOrNull(dest);
+  if (existing) {
+    if (existing.isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symlink: ${dest}`);
+    }
+    if (existing.isFile() && !ownedPaths.has(dest)) {
+      throw new Error(`Refusing to overwrite unowned file: ${dest}`);
+    }
+    if (!existing.isFile()) {
+      throw new Error(`Refusing to overwrite non-file entry: ${dest}`);
+    }
+  }
+  mkdirSync(dirname(dest), { recursive: true });
+  copyFileSync(src, dest);
+  ownedEntries.push({ path: dest, kind: "file", sha256: sha256File(dest) });
 }
 
 function linkOrCopyDir(srcDir, destDir, useSymlink, dryRun, ownedEntries, ownedPaths = new Set()) {
@@ -194,18 +286,43 @@ function linkOrCopyDir(srcDir, destDir, useSymlink, dryRun, ownedEntries, ownedP
   if (dryRun) {
     return { strategy: "dry-run-copy", files: files.length };
   }
+  prepareCopyDestDir(destDir, ownedPaths);
   for (const f of files) {
     const dest = join(destDir, f.rel);
-    mkdirSync(dirname(dest), { recursive: true });
-    copyFileSync(f.full, dest);
-    ownedEntries.push({ path: dest, kind: "file", sha256: sha256File(dest) });
+    safeCopyFile(f.full, dest, ownedEntries, ownedPaths);
   }
   return { strategy: useSymlink ? "copy-fallback" : "copy", files: files.length };
+}
+
+function installSkillDir(bundleRoot, skillSrc, dest, useSymlink, dryRun, ownedEntries, ownedPaths) {
+  const res = linkOrCopyDir(skillSrc, dest, useSymlink, dryRun, ownedEntries, ownedPaths);
+  if (res.strategy === "copy" || res.strategy === "copy-fallback" || res.strategy === "dry-run-copy") {
+    let extraFiles = 0;
+    const skillOwnedPaths = new Set([...ownedPaths, ...ownedEntries.map((e) => e.path)]);
+    const evalsSrc = join(bundleRoot, "evals");
+    if (existsSync(evalsSrc) && lstatOrNull(evalsSrc)?.isDirectory()) {
+      const evalsRes = linkOrCopyDir(evalsSrc, join(dest, "evals"), false, dryRun, ownedEntries, skillOwnedPaths);
+      extraFiles += evalsRes.files;
+    }
+    const pluginSrc = join(bundleRoot, "plugin.json");
+    if (existsSync(pluginSrc) && lstatOrNull(pluginSrc)?.isFile()) {
+      extraFiles += 1;
+      if (!dryRun) {
+        const refreshedOwned = new Set([...skillOwnedPaths, ...ownedEntries.map((e) => e.path)]);
+        safeCopyFile(pluginSrc, join(dest, "plugin.json"), ownedEntries, refreshedOwned);
+      }
+    }
+    return { ...res, files: res.files + extraFiles };
+  }
+  return res;
 }
 
 function copyBundleEntries(bundleRoot, destDir, useSymlink, dryRun, ownedEntries, ownedPaths = new Set()) {
   if (useSymlink) {
     return linkOrCopyDir(bundleRoot, destDir, true, dryRun, ownedEntries, ownedPaths);
+  }
+  if (!dryRun) {
+    prepareCopyDestDir(destDir, ownedPaths);
   }
   const allow = ["plugin.json", "rules", "AGENTS.md", "agents", "install.mjs", "assets", "skills", "evals", "memory", ".claude-plugin", ".codex-plugin"];
   let count = 0;
@@ -219,10 +336,7 @@ function copyBundleEntries(bundleRoot, destDir, useSymlink, dryRun, ownedEntries
     } else if (st.isFile()) {
       count += 1;
       if (!dryRun) {
-        const dest = join(destDir, name);
-        mkdirSync(dirname(dest), { recursive: true });
-        copyFileSync(src, dest);
-        ownedEntries.push({ path: dest, kind: "file", sha256: sha256File(dest) });
+        safeCopyFile(src, join(destDir, name), ownedEntries, ownedPaths);
       }
     }
   }
@@ -263,7 +377,7 @@ export function installBundle(options = {}) {
         agent.mode === "plugin"
           ? copyBundleEntries(bundleRoot, dest, useSymlink, dryRun, ownedEntries, ownedPaths)
           : existsSync(skillSrc)
-            ? linkOrCopyDir(skillSrc, dest, useSymlink, dryRun, ownedEntries, ownedPaths)
+            ? installSkillDir(bundleRoot, skillSrc, dest, useSymlink, dryRun, ownedEntries, ownedPaths)
             : copyBundleEntries(bundleRoot, dest, useSymlink, dryRun, ownedEntries, ownedPaths);
       results.push({ tool: agent.id, dest, ...res });
     }
@@ -271,6 +385,14 @@ export function installBundle(options = {}) {
 
   if (!dryRun && ownedEntries.length > 0) {
     const existingByPath = new Map(existingReceipt.entries.map((e) => [e.path, e]));
+    for (const r of results) {
+      if (r.strategy === "copy" || r.strategy === "copy-fallback") {
+        const prev = existingByPath.get(r.dest);
+        if (prev && prev.kind === "link") {
+          existingByPath.delete(r.dest);
+        }
+      }
+    }
     for (const entry of ownedEntries) {
       existingByPath.set(entry.path, entry);
     }
@@ -286,17 +408,24 @@ export function installBundle(options = {}) {
 }
 
 function resolveUninstallReceiptPaths(receiptRoot, options) {
-  if (options.slug) {
+  if (options.slug !== undefined) {
+    if (!isValidSlug(options.slug)) {
+      throw new Error(`Invalid bundle slug: ${options.slug}`);
+    }
     return [receiptFilePath(receiptRoot, options.slug)];
   }
   if (options.bundleRoot) {
+    let slug;
     try {
-      const { slug } = discoverBundle(resolve(options.bundleRoot));
-      const perSlug = receiptFilePath(receiptRoot, slug);
-      if (existsSync(perSlug)) return [perSlug];
-    } catch {
-      // Fall back to scanning receipts in receiptRoot.
+      ({ slug } = discoverBundle(resolve(options.bundleRoot)));
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("Invalid bundle slug:")) {
+        throw err;
+      }
+      return [];
     }
+    const perSlug = receiptFilePath(receiptRoot, slug);
+    return existsSync(perSlug) ? [perSlug] : [];
   }
   const matches = [];
   if (existsSync(receiptRoot)) {
@@ -316,6 +445,7 @@ export function uninstallBundle(options = {}) {
   const home = options.home ?? homedir();
   const receiptRoot = target ?? join(home, ".workflow-creator");
   const dryRun = Boolean(options.dryRun);
+  const allowedRoots = getAllowedInstallRoots(target, home);
   const receiptPaths = resolveUninstallReceiptPaths(receiptRoot, options).filter((p) => existsSync(p));
 
   if (receiptPaths.length === 0) {
@@ -329,6 +459,11 @@ export function uninstallBundle(options = {}) {
     const remaining = [];
 
     for (const entry of receipt.entries) {
+      if (!isAllowedUninstallPath(entry.path, allowedRoots)) {
+        retained.push({ path: entry.path, reason: "outside-allowed-root" });
+        remaining.push(entry);
+        continue;
+      }
       const st = lstatOrNull(entry.path);
       if (!st) {
         removed.push({ path: entry.path, reason: "already-absent" });
@@ -388,11 +523,13 @@ if (isMain) {
     const opts = parseArgs(process.argv.slice(2));
     if (opts.help) {
       process.stdout.write(
-        "Usage: node install.mjs [--target <dir>] [--tool <id>]... [--dry-run] [--symlink] [--uninstall] [--json]\n",
+        "Usage: node install.mjs [--target <dir>] [--slug <slug>] [--tool <id>]... [--dry-run] [--symlink] [--uninstall] [--json]\n",
       );
       process.exit(0);
     }
-    const out = opts.uninstall ? uninstallBundle(opts) : installBundle(opts);
+    const out = opts.uninstall
+      ? uninstallBundle({ ...opts, bundleRoot: opts.bundleRoot ?? dirname(fileURLToPath(import.meta.url)) })
+      : installBundle(opts);
     if (opts.json) {
       process.stdout.write(JSON.stringify(out, null, 2) + "\n");
     } else if (opts.uninstall) {

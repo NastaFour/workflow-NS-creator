@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  copyFileSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { detectUnsafeText } from "../../templates/memory.mjs";
 
 const MEMORY_SCRIPT = resolve("templates/memory.mjs");
 
@@ -263,6 +272,96 @@ test("inspect resolves target root config.default.json when --root is passed wit
     const parsed = JSON.parse(res.stdout);
     assert.equal(parsed.variance_level, 0.88);
     assert.equal(parsed.slug, "vfx-demo");
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test("JDC-04: skill-mode memory resolves plugin.json first, falls back to SKILL.md or basename, and validates slug", () => {
+  const base = mkdtempSync(join(tmpdir(), "wc-mem-skillmode-"));
+  const appdata = join(base, "appdata");
+  const env = { ...process.env, WC_APPDATA_DIR: appdata, WC_MEMORY_LOCAL_ONLY: "1" };
+  mkdirSync(appdata, { recursive: true });
+  try {
+    // 1. skillDir/plugin.json wins over parent plugin.json.
+    const hostA = join(base, "host-a");
+    const skillA = join(hostA, "skills", "skill-alpha");
+    mkdirSync(join(skillA, "scripts", "_kernel"), { recursive: true });
+    copyFileSync(MEMORY_SCRIPT, join(skillA, "scripts", "_kernel", "memory.mjs"));
+    writeFileSync(join(hostA, "plugin.json"), JSON.stringify({ name: "wrong-parent" }));
+    writeFileSync(join(skillA, "plugin.json"), JSON.stringify({ name: "skill-alpha" }));
+    const resA = spawnSync(process.execPath, [join(skillA, "scripts", "_kernel", "memory.mjs"), "inspect"], {
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(resA.status, 0, resA.stderr);
+    const infoA = JSON.parse(resA.stdout);
+    assert.equal(infoA.slug, "skill-alpha");
+    assert.equal(infoA.workflow_file, join(skillA, "memory", "observations.jsonl"));
+
+    // 2. No plugin.json: SKILL.md frontmatter name wins and root stays skillDir.
+    const skillB = join(base, "host-b", "folder-b");
+    mkdirSync(join(skillB, "scripts", "_kernel"), { recursive: true });
+    copyFileSync(MEMORY_SCRIPT, join(skillB, "scripts", "_kernel", "memory.mjs"));
+    writeFileSync(join(skillB, "SKILL.md"), "---\nname: frontmatter-beta\ndescription: demo\n---\n");
+    const resB = spawnSync(process.execPath, [join(skillB, "scripts", "_kernel", "memory.mjs"), "inspect"], {
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(resB.status, 0, resB.stderr);
+    const infoB = JSON.parse(resB.stdout);
+    assert.equal(infoB.slug, "frontmatter-beta");
+    assert.equal(infoB.workflow_file, join(skillB, "memory", "observations.jsonl"));
+
+    // 3. No plugin.json and no SKILL.md: basename(skillDir) validated with isValidSlug.
+    const skillC = join(base, "host-c", "gamma-dir");
+    mkdirSync(join(skillC, "scripts", "_kernel"), { recursive: true });
+    copyFileSync(MEMORY_SCRIPT, join(skillC, "scripts", "_kernel", "memory.mjs"));
+    const resC = spawnSync(process.execPath, [join(skillC, "scripts", "_kernel", "memory.mjs"), "inspect"], {
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(resC.status, 0, resC.stderr);
+    const infoC = JSON.parse(resC.stdout);
+    assert.equal(infoC.slug, "gamma-dir");
+    assert.equal(infoC.workflow_file, join(skillC, "memory", "observations.jsonl"));
+
+    // 4. Invalid plugin.json slug is never accepted.
+    const skillD = join(base, "host-d", "delta-dir");
+    mkdirSync(join(skillD, "scripts", "_kernel"), { recursive: true });
+    copyFileSync(MEMORY_SCRIPT, join(skillD, "scripts", "_kernel", "memory.mjs"));
+    writeFileSync(join(skillD, "plugin.json"), JSON.stringify({ name: "../evil" }));
+    const resD = spawnSync(process.execPath, [join(skillD, "scripts", "_kernel", "memory.mjs"), "inspect"], {
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(resD.status, 0, resD.stderr);
+    assert.equal(JSON.parse(resD.stdout).slug, "workflow");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("JDC-05 & JDC-06: blocks bidi isolates, variation selectors, Unicode tags, and scans metadata fields", () => {
+  assert.equal(detectUnsafeText("ok\u2066hidden"), "hidden-unicode-control");
+  assert.equal(detectUnsafeText("ok\uFE0Fhidden"), "hidden-unicode-control");
+  assert.equal(detectUnsafeText("ok\u{E0041}hidden"), "hidden-unicode-control");
+  assert.equal(detectUnsafeText("ok\u{E0100}hidden"), "hidden-unicode-control");
+
+  const ctx = setupBundle();
+  try {
+    const tagPayload = "safe\u{E0020}text";
+    for (const [label, extra] of [
+      ["topic-key", ["--topic-key", `workflow/vfx/${tagPayload}`, "--run-id", "r1", "--sha256", "abc"]],
+      ["run-id", ["--topic-key", "workflow/vfx/clean-1", "--run-id", tagPayload, "--sha256", "abc"]],
+      ["sha256", ["--topic-key", "workflow/vfx/clean-2", "--run-id", "r1", "--sha256", `a\u2066b`]],
+    ]) {
+      const res = runMemory(ctx, ["save", "--title", "Clean title", "--content", "Clean content", ...extra]);
+      assert.equal(res.status, 3, `expected exit 3 for unsafe ${label}, got ${res.status}: ${res.stderr}`);
+      assert.ok(res.stderr.includes("SECURITY_BLOCKED"));
+    }
+    const inspect = JSON.parse(runMemory(ctx, ["inspect"]).stdout);
+    assert.equal(inspect.counts.workflow, 0);
   } finally {
     rmSync(ctx.root, { recursive: true, force: true });
   }

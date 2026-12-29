@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
-import { runFloorVerification } from "../../templates/verify-floors.mjs";
+import { evaluateCase, resolveConfinedTarget, runFloorVerification } from "../../templates/verify-floors.mjs";
 
 test("verify-floors evaluates all 4 deterministic assertion kinds", () => {
   const workdir = mkdtempSync(join(tmpdir(), "wc-floors-test-"));
@@ -58,5 +59,103 @@ test("verify-floors evaluates all 4 deterministic assertion kinds", () => {
     assert.equal(failRes.total, 4);
   } finally {
     rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("JDC-01: resolveConfinedTarget rejects traversal, absolutes, drives, NUL, and escaping symlinks", () => {
+  const base = mkdtempSync(join(tmpdir(), "wc-floors-confine-"));
+  const workdir = join(base, "work");
+  const outside = join(base, "outside");
+  mkdirSync(workdir, { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  writeFileSync(join(outside, "secret.json"), JSON.stringify({ secret: "TOP_SECRET_VALUE" }));
+  writeFileSync(join(workdir, "safe.json"), JSON.stringify({ secret: "TOP_SECRET_VALUE" }));
+  try {
+    for (const bad of [
+      "",
+      "   ",
+      null,
+      "../outside/secret.json",
+      "sub/../../outside/secret.json",
+      "/etc/passwd",
+      "\\windows\\system32",
+      "C:\\secret.json",
+      "safe.json:stream",
+      "safe.json\0.txt",
+    ]) {
+      assert.throws(() => resolveConfinedTarget(workdir, bad), /invalid target/, `expected rejection for ${JSON.stringify(bad)}`);
+      const res = evaluateCase({ id: "t", kind: "file_exists", target: bad }, workdir);
+      assert.equal(res.pass, false);
+    }
+
+    // json_key_equals never leaks arbitrary JSON values in detail.
+    const mismatch = evaluateCase(
+      { id: "m1", kind: "json_key_equals", target: "safe.json", pattern: "secret", expected: "other" },
+      workdir,
+    );
+    assert.equal(mismatch.pass, false);
+    assert.equal(mismatch.detail, "value mismatch at secret");
+    assert.ok(!mismatch.detail.includes("TOP_SECRET_VALUE"));
+
+    // Symlink escaping workdir is rejected across all file-reading assertions.
+    const linkPath = join(workdir, "escape.json");
+    let linked = false;
+    try {
+      symlinkSync(join(outside, "secret.json"), linkPath, "file");
+      linked = true;
+    } catch {
+      // Skip symlink sub-check if OS denies file symlinks.
+    }
+    if (linked) {
+      for (const kind of ["file_exists", "json_key_equals", "regex_absent"]) {
+        const res = evaluateCase({ id: `sym-${kind}`, kind, target: "escape.json", pattern: "secret", expected: "x" }, workdir);
+        assert.equal(res.pass, false);
+        assert.ok(res.detail.includes("symlink escapes workdir"), res.detail);
+      }
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("JDC-04: verify-floors CLI prefers skillDir evals/evals.json over bundleRoot evals/evals.json", () => {
+  const base = mkdtempSync(join(tmpdir(), "wc-floors-layout-"));
+  const skillDir = join(base, "my-skill");
+  const kernelDir = join(skillDir, "scripts", "_kernel");
+  mkdirSync(kernelDir, { recursive: true });
+  mkdirSync(join(skillDir, "evals"), { recursive: true });
+  const parentRoot = resolve(skillDir, "..", "..");
+  try {
+    copyFileSync(resolve("templates/verify-floors.mjs"), join(kernelDir, "verify-floors.mjs"));
+    writeFileSync(join(skillDir, "marker-skill.txt"), "ok");
+    writeFileSync(
+      join(skillDir, "evals", "evals.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        cases: [{ id: "skill-eval", kind: "file_exists", target: "marker-skill.txt" }],
+      }),
+    );
+    // Parent evals would fail if picked instead of skillDir evals.
+    const parentEvalsDir = join(parentRoot, "evals");
+    mkdirSync(parentEvalsDir, { recursive: true });
+    writeFileSync(
+      join(parentEvalsDir, "evals.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        cases: [{ id: "parent-eval", kind: "file_exists", target: "nonexistent-parent-marker.txt" }],
+      }),
+    );
+
+    const run = spawnSync(
+      process.execPath,
+      [join(kernelDir, "verify-floors.mjs"), "--workdir", skillDir, "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(run.status, 0, run.stderr);
+    const parsed = JSON.parse(run.stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.results[0].id, "skill-eval");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
   }
 });

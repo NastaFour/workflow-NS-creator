@@ -10,19 +10,60 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 function findDefaults() {
   const scriptDir = dirname(fileURLToPath(import.meta.url));
   const skillDir = resolve(scriptDir, "..", "..");
   const bundleRoot = resolve(skillDir, "..", "..");
+  const skillEvals = join(skillDir, "evals", "evals.json");
+  const bundleEvals = join(bundleRoot, "evals", "evals.json");
   return {
     bundleRoot,
-    evalsPath: join(bundleRoot, "evals", "evals.json"),
+    evalsPath: existsSync(skillEvals) ? skillEvals : bundleEvals,
     configPath: join(skillDir, "config.default.json"),
   };
+}
+
+export function resolveConfinedTarget(workdir, target) {
+  if (typeof target !== "string" || !target.trim()) {
+    throw new Error("invalid target: empty or missing");
+  }
+  if (target.includes("\0")) {
+    throw new Error("invalid target: NUL byte");
+  }
+  const trimmed = target.trim();
+  if (
+    target.startsWith("/") ||
+    target.startsWith("\\") ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("\\")
+  ) {
+    throw new Error(`invalid target: absolute path rejected (${target})`);
+  }
+  if (target.includes(":")) {
+    throw new Error(`invalid target: drive or stream colon rejected (${target})`);
+  }
+  if (target.split(/[/\\]+/).includes("..")) {
+    throw new Error(`invalid target: path traversal rejected (${target})`);
+  }
+  const resolvedWorkdir = resolve(workdir);
+  const candidate = resolve(resolvedWorkdir, target);
+  const rel = relative(resolvedWorkdir, candidate);
+  if (rel.startsWith("..") || isAbsolute(rel)) {
+    throw new Error(`invalid target: escapes workdir (${target})`);
+  }
+  if (existsSync(candidate) && existsSync(resolvedWorkdir)) {
+    const realWorkdir = realpathSync(resolvedWorkdir);
+    const realCandidate = realpathSync(candidate);
+    const realRel = relative(realWorkdir, realCandidate);
+    if (realRel.startsWith("..") || isAbsolute(realRel)) {
+      throw new Error(`invalid target: symlink escapes workdir (${target})`);
+    }
+  }
+  return candidate;
 }
 
 function getByDotPath(obj, dotPath) {
@@ -55,32 +96,34 @@ export function evaluateCase(evalCase, workdir) {
   const kind = evalCase.kind;
   const timeoutMs = (Number(evalCase.timeout_secs) > 0 ? Number(evalCase.timeout_secs) : 30) * 1000;
 
-  if (kind === "file_exists") {
-    const targetPath = resolve(workdir, String(evalCase.target ?? ""));
-    const pass = existsSync(targetPath);
-    return { id, kind, pass, detail: pass ? "exists" : `missing: ${evalCase.target}` };
-  }
-
-  if (kind === "json_key_equals") {
-    const targetPath = resolve(workdir, String(evalCase.target ?? ""));
-    if (!existsSync(targetPath)) {
-      return { id, kind, pass: false, detail: `missing: ${evalCase.target}` };
+  if (kind === "file_exists" || kind === "json_key_equals" || kind === "regex_absent") {
+    let targetPath;
+    try {
+      targetPath = resolveConfinedTarget(workdir, evalCase.target);
+    } catch (err) {
+      return { id, kind, pass: false, detail: err instanceof Error ? err.message : String(err) };
     }
-    const parsed = JSON.parse(readFileSync(targetPath, "utf8"));
-    const lookup = getByDotPath(parsed, evalCase.pattern);
-    const pass = lookup.found && JSON.stringify(lookup.value) === JSON.stringify(evalCase.expected);
-    return {
-      id,
-      kind,
-      pass,
-      detail: pass
-        ? "matched"
-        : `expected ${JSON.stringify(evalCase.expected)} at ${evalCase.pattern}, got ${JSON.stringify(lookup.value)}`,
-    };
-  }
 
-  if (kind === "regex_absent") {
-    const targetPath = resolve(workdir, String(evalCase.target ?? ""));
+    if (kind === "file_exists") {
+      const pass = existsSync(targetPath);
+      return { id, kind, pass, detail: pass ? "exists" : `missing: ${evalCase.target}` };
+    }
+
+    if (kind === "json_key_equals") {
+      if (!existsSync(targetPath)) {
+        return { id, kind, pass: false, detail: `missing: ${evalCase.target}` };
+      }
+      const parsed = JSON.parse(readFileSync(targetPath, "utf8"));
+      const lookup = getByDotPath(parsed, evalCase.pattern);
+      const pass = lookup.found && JSON.stringify(lookup.value) === JSON.stringify(evalCase.expected);
+      return {
+        id,
+        kind,
+        pass,
+        detail: pass ? "matched" : `value mismatch at ${evalCase.pattern}`,
+      };
+    }
+
     if (!existsSync(targetPath)) {
       return { id, kind, pass: false, detail: `missing: ${evalCase.target}` };
     }

@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { platform, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import test from "node:test";
-import { installBundle, uninstallBundle } from "../../install.mjs";
+import { discoverBundle, installBundle, isValidSlug, uninstallBundle } from "../../install.mjs";
 
 function makeSampleBundle() {
   const base = mkdtempSync(join(tmpdir(), "wc-inst-test-"));
@@ -110,6 +121,180 @@ test("install isolates receipts per slug, cleans dangling symlinks, and protects
       rmSync(bundleD, { recursive: true, force: true });
       const removedD = uninstallBundle({ target: targetDir, slug: "flow-d" });
       assert.ok(removedD.removed.some((r) => r.reason === "link-removed"));
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("JDC-02: slug validation, uninstall root confinement, and copy overwrite protection", () => {
+  assert.equal(isValidSlug("sample-flow-1"), true);
+  for (const bad of ["", "../evil", "BadCase", "con", "nul", "com1", "lpt9", "a".repeat(65), "foo_bar", "-lead", "trail-"]) {
+    assert.equal(isValidSlug(bad), false, `expected invalid slug: ${bad}`);
+  }
+
+  const base = mkdtempSync(join(tmpdir(), "wc-inst-jdc02-"));
+  const bundleRoot = join(base, "bundle");
+  const targetDir = join(base, "target");
+  const outsideDir = join(base, "outside");
+  mkdirSync(join(bundleRoot, "skills", "con"), { recursive: true });
+  mkdirSync(targetDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  writeFileSync(join(bundleRoot, "plugin.json"), JSON.stringify({ name: "con" }));
+  try {
+    assert.throws(() => discoverBundle(bundleRoot), /Invalid bundle slug/);
+    assert.throws(() => installBundle({ bundleRoot, target: targetDir }), /Invalid bundle slug/);
+    assert.throws(() => uninstallBundle({ target: targetDir, slug: "../escape" }), /Invalid bundle slug/);
+
+    // Receipt pointing outside targetDir must be retained, never deleted.
+    const victim = join(outsideDir, "victim.txt");
+    writeFileSync(victim, "must-survive");
+    const forgedReceipt = join(targetDir, ".install-receipt.safe-flow.json");
+    writeFileSync(
+      forgedReceipt,
+      JSON.stringify({
+        schema_version: "1.0",
+        slug: "safe-flow",
+        entries: [{ path: victim, kind: "file", sha256: "deadbeef" }],
+      }),
+    );
+    const out = uninstallBundle({ target: targetDir, slug: "safe-flow" });
+    assert.equal(existsSync(victim), true);
+    assert.ok(out.retained.some((r) => r.path === victim && r.reason === "outside-allowed-root"));
+
+    // Copy mode refuses to overwrite unowned pre-existing regular file.
+    const validBundle = join(base, "valid-bundle");
+    mkdirSync(join(validBundle, "skills", "safe-copy"), { recursive: true });
+    writeFileSync(join(validBundle, "plugin.json"), JSON.stringify({ name: "safe-copy" }));
+    writeFileSync(join(validBundle, "skills", "safe-copy", "SKILL.md"), "---\nname: safe-copy\n---\n");
+    const preExisting = join(targetDir, "safe-copy", "plugin.json");
+    mkdirSync(join(targetDir, "safe-copy"), { recursive: true });
+    writeFileSync(preExisting, "user-owned-plugin");
+    assert.throws(
+      () => installBundle({ bundleRoot: validBundle, target: targetDir }),
+      /Refusing to overwrite unowned file/,
+    );
+    assert.equal(readFileSync(preExisting, "utf8"), "user-owned-plugin");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("JDC-03: copy reinstall over owned symlink unlinks first and clears stale link receipt; CLI scopes uninstall", () => {
+  const base = mkdtempSync(join(tmpdir(), "wc-inst-jdc03-"));
+  const targetDir = join(base, "target");
+  const bundleA = join(base, "bundle-a");
+  const bundleB = join(base, "bundle-b");
+  mkdirSync(join(bundleA, "skills", "flow-a"), { recursive: true });
+  mkdirSync(join(bundleB, "skills", "flow-b"), { recursive: true });
+  mkdirSync(targetDir, { recursive: true });
+  writeFileSync(join(bundleA, "plugin.json"), JSON.stringify({ name: "flow-a", version: "1.0.0" }));
+  writeFileSync(join(bundleA, "skills", "flow-a", "SKILL.md"), "---\nname: flow-a\n---\n");
+  copyFileSync(resolve("install.mjs"), join(bundleA, "install.mjs"));
+  writeFileSync(join(bundleB, "plugin.json"), JSON.stringify({ name: "flow-b", version: "1.0.0" }));
+  writeFileSync(join(bundleB, "skills", "flow-b", "SKILL.md"), "---\nname: flow-b\n---\n");
+  try {
+    // Symlink -> copy transition for owned symlink.
+    const symRes = installBundle({ bundleRoot: bundleA, target: targetDir, symlink: true });
+    const destA = join(targetDir, "flow-a");
+    if (symRes.results[0].strategy === "junction" || symRes.results[0].strategy === "symlink") {
+      assert.equal(lstatSync(destA).isSymbolicLink(), true);
+      writeFileSync(join(bundleA, "plugin.json"), JSON.stringify({ name: "flow-a", version: "2.0.0" }));
+      const copyRes = installBundle({ bundleRoot: bundleA, target: targetDir, symlink: false });
+      assert.equal(copyRes.results[0].strategy, "copy");
+      assert.equal(lstatSync(destA).isSymbolicLink(), false);
+      const receipt = JSON.parse(readFileSync(join(targetDir, ".install-receipt.flow-a.json"), "utf8"));
+      assert.equal(receipt.entries.some((e) => e.path === destA && e.kind === "link"), false);
+      // Verify source bundle was never clobbered.
+      assert.equal(JSON.parse(readFileSync(join(bundleA, "plugin.json"), "utf8")).version, "2.0.0");
+    } else {
+      installBundle({ bundleRoot: bundleA, target: targetDir, symlink: false });
+    }
+
+    // Unowned symlink at destDir is refused in copy mode.
+    const unownedBundle = join(base, "bundle-u");
+    const unownedTarget = join(base, "unowned-src");
+    mkdirSync(join(unownedBundle, "skills", "flow-u"), { recursive: true });
+    mkdirSync(unownedTarget, { recursive: true });
+    writeFileSync(join(unownedBundle, "plugin.json"), JSON.stringify({ name: "flow-u" }));
+    const destU = join(targetDir, "flow-u");
+    let createdUnownedLink = false;
+    try {
+      symlinkSync(unownedTarget, destU, platform() === "win32" ? "junction" : "dir");
+      createdUnownedLink = true;
+    } catch {
+      // Skip if host disallows creating junction/symlink.
+    }
+    if (createdUnownedLink) {
+      assert.throws(
+        () => installBundle({ bundleRoot: unownedBundle, target: targetDir, symlink: false }),
+        /Refusing to overwrite unowned symlink/,
+      );
+    }
+
+    // CLI --uninstall scopes to its own bundle and preserves bundle-b.
+    installBundle({ bundleRoot: bundleB, target: targetDir });
+    const helpRun = spawnSync(process.execPath, [join(bundleA, "install.mjs"), "--help"], { encoding: "utf8" });
+    assert.ok(helpRun.stdout.includes("--slug"));
+    const uninstRun = spawnSync(
+      process.execPath,
+      [join(bundleA, "install.mjs"), "--uninstall", "--target", targetDir],
+      { encoding: "utf8" },
+    );
+    assert.equal(uninstRun.status, 0, uninstRun.stderr);
+    assert.equal(existsSync(join(targetDir, ".install-receipt.flow-a.json")), false);
+    assert.equal(existsSync(join(targetDir, ".install-receipt.flow-b.json")), true);
+    assert.equal(existsSync(join(targetDir, "flow-b", "plugin.json")), true);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("JDC-04: mode=skill copy install includes evals/ and plugin.json without mutating skillSrc on symlink", () => {
+  const base = mkdtempSync(join(tmpdir(), "wc-inst-jdc04-"));
+  const bundleRoot = join(base, "bundle");
+  const skillDir = join(bundleRoot, "skills", "skill-solo");
+  const targetDir = join(base, "target");
+  mkdirSync(skillDir, { recursive: true });
+  mkdirSync(join(bundleRoot, "evals"), { recursive: true });
+  mkdirSync(targetDir, { recursive: true });
+  writeFileSync(join(bundleRoot, "plugin.json"), JSON.stringify({ name: "skill-solo", version: "1.0.0" }));
+  writeFileSync(join(bundleRoot, "evals", "evals.json"), JSON.stringify({ schema_version: "1.0", cases: [] }));
+  writeFileSync(join(skillDir, "SKILL.md"), "---\nname: skill-solo\ndescription: demo\n---\n");
+  try {
+    const copyRes = installBundle({
+      bundleRoot,
+      target: targetDir,
+      tools: ["claude-code"],
+      symlink: false,
+    });
+    assert.equal(copyRes.results.length, 1);
+    const dest = join(targetDir, ".claude", "skills", "skill-solo");
+    assert.ok(existsSync(join(dest, "SKILL.md")));
+    assert.ok(existsSync(join(dest, "plugin.json")));
+    assert.ok(existsSync(join(dest, "evals", "evals.json")));
+
+    const receipt = JSON.parse(readFileSync(copyRes.receiptPath, "utf8"));
+    assert.ok(receipt.entries.some((e) => e.path === join(dest, "plugin.json")));
+    assert.ok(receipt.entries.some((e) => e.path === join(dest, "evals", "evals.json")));
+
+    const removed = uninstallBundle({ target: targetDir, slug: "skill-solo" });
+    assert.equal(removed.retained.length, 0);
+    assert.equal(existsSync(join(dest, "plugin.json")), false);
+    assert.equal(existsSync(join(dest, "evals", "evals.json")), false);
+
+    // Symlink mode must not copy evals/ or plugin.json back into skillSrc.
+    const symTargetDir = join(base, "sym-target");
+    mkdirSync(symTargetDir, { recursive: true });
+    const symRes = installBundle({
+      bundleRoot,
+      target: symTargetDir,
+      tools: ["claude-code"],
+      symlink: true,
+    });
+    if (symRes.results[0].strategy === "junction" || symRes.results[0].strategy === "symlink") {
+      assert.equal(existsSync(join(skillDir, "plugin.json")), false);
+      assert.equal(existsSync(join(skillDir, "evals", "evals.json")), false);
     }
   } finally {
     rmSync(base, { recursive: true, force: true });
