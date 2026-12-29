@@ -1,8 +1,9 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -462,6 +463,78 @@ fn commit_staged_dir(staging: &Path, dest: &Path, force: bool) -> Result<(), Exp
     }
 }
 
+const EXTERNAL_SCANNER_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|err| err.to_string())?;
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!("command timed out after {}s", timeout.as_secs()));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(Duration::from_millis(25).min(remaining));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(err.to_string());
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn run_external_gates_with_doctor(
     doc: &DoctorReport,
     staging_path: &Path,
@@ -479,10 +552,9 @@ fn run_external_gates_with_doctor(
     if doc.node.found {
         let node_exe = doc.node.path.as_deref().unwrap_or("node");
         if let Some(spector) = &doc.skills_gv.skill_spector {
-            match Command::new(node_exe)
-                .args([spector.as_str(), staging_str.as_ref(), "--strict"])
-                .output()
-            {
+            let mut cmd = Command::new(node_exe);
+            cmd.args([spector.as_str(), staging_str.as_ref(), "--strict"]);
+            match run_command_with_timeout(&mut cmd, EXTERNAL_SCANNER_TIMEOUT) {
                 Ok(out) => {
                     let code = out.status.code().unwrap_or(1);
                     spector_exit = Some(code);
@@ -515,19 +587,18 @@ fn run_external_gates_with_doctor(
     if doc.python.found {
         let py_exe = doc.python.path.as_deref().unwrap_or("python");
         if let Some(shield) = &doc.skills_gv.prompt_shield {
-            match Command::new(py_exe)
-                .args([
-                    shield.as_str(),
-                    staging_str.as_ref(),
-                    "--paranoia",
-                    "9",
-                    "--decode-depth",
-                    "8",
-                    "--quarantine-strictness",
-                    "10",
-                ])
-                .output()
-            {
+            let mut cmd = Command::new(py_exe);
+            cmd.args([
+                shield.as_str(),
+                staging_str.as_ref(),
+                "--paranoia",
+                "9",
+                "--decode-depth",
+                "8",
+                "--quarantine-strictness",
+                "10",
+            ]);
+            match run_command_with_timeout(&mut cmd, EXTERNAL_SCANNER_TIMEOUT) {
                 Ok(out) => {
                     let code = out.status.code().unwrap_or(1);
                     shield_exit = Some(code);
@@ -552,10 +623,9 @@ fn run_external_gates_with_doctor(
 
     if doc.agy.found {
         let agy_exe = doc.agy.path.as_deref().unwrap_or("agy");
-        match Command::new(agy_exe)
-            .args(["plugin", "validate", staging_str.as_ref(), "--strict"])
-            .output()
-        {
+        let mut cmd = Command::new(agy_exe);
+        cmd.args(["plugin", "validate", staging_str.as_ref(), "--strict"]);
+        match run_command_with_timeout(&mut cmd, EXTERNAL_SCANNER_TIMEOUT) {
             Ok(out) => {
                 agy_ok = out.status.success();
                 if !agy_ok {
@@ -999,6 +1069,33 @@ mod tests {
                 && spector_finding.message.contains("err-msg"),
             "expected both stdout and stderr, got {:?}",
             spector_finding.message
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn run_command_with_timeout_kills_hanging_process() -> Result<(), Box<dyn std::error::Error>> {
+        let real_doc = run_doctor();
+        if !real_doc.node.found {
+            return Ok(());
+        }
+        let node_exe = real_doc.node.path.as_deref().unwrap_or("node");
+        let mut cmd = Command::new(node_exe);
+        cmd.args(["-e", "setTimeout(()=>{}, 15000)"]);
+        let started = Instant::now();
+        let res = run_command_with_timeout(&mut cmd, Duration::from_millis(250));
+        let elapsed = started.elapsed();
+        let err = match res {
+            Ok(_) => return Err("expected timeout error for sleeping subprocess".into()),
+            Err(msg) => msg,
+        };
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error message, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "expected prompt termination after timeout, took {elapsed:?}"
         );
         Ok(())
     }

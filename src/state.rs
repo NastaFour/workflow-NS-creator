@@ -1,6 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -205,8 +205,46 @@ pub fn load_issues(appdata_dir: &Path, run_id: &str) -> Result<Vec<IssueEntry>, 
     Ok(serde_json::from_str(&raw)?)
 }
 
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    let mut has_root = false;
+    let mut normal_count: usize = 0;
+
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => {
+                normalized.push(prefix.as_os_str());
+            }
+            Component::RootDir => {
+                has_root = true;
+                normalized.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_count > 0 {
+                    normalized.pop();
+                    normal_count -= 1;
+                } else if !has_root {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(part) => {
+                normal_count += 1;
+                normalized.push(part);
+            }
+        }
+    }
+
+    normalized
+}
+
 fn canonicalize_existing_or_parent(path: &Path) -> Result<PathBuf, std::io::Error> {
-    let mut existing = path.to_path_buf();
+    let absolute = if path.is_relative() {
+        std::env::current_dir()?.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut existing = lexical_normalize(&absolute);
     let mut tail = Vec::new();
     while !existing.exists() {
         let Some(file_name) = existing.file_name() else {
@@ -225,15 +263,9 @@ fn canonicalize_existing_or_parent(path: &Path) -> Result<PathBuf, std::io::Erro
         existing
     };
     for part in tail.into_iter().rev() {
-        if part == "." {
-            continue;
-        } else if part == ".." {
-            base.pop();
-        } else {
-            base.push(part);
-        }
+        base.push(part);
     }
-    Ok(base)
+    Ok(lexical_normalize(&base))
 }
 
 fn ensure_disjoint_paths(a: &Path, b: &Path, label: &str) -> Result<(), StateError> {

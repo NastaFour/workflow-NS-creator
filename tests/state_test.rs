@@ -187,3 +187,42 @@ fn snapshot_and_rollback_reject_non_directories_and_overlapping_paths(
     assert_eq!(fs::read_to_string(workspace.join("a.txt"))?, "v2");
     Ok(())
 }
+
+#[test]
+fn disjoint_path_check_rejects_non_existent_parent_traversal(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use workflow_creator::state::StateError;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let out = root.join("out");
+    fs::create_dir_all(&out)?;
+    fs::write(out.join("file.txt"), "data")?;
+
+    let missing_parent_to_out = root.join("missing").join("..").join("out");
+    assert!(matches!(
+        snapshot_iteration(&missing_parent_to_out, "run-trav", 1, &out),
+        Err(StateError::OverlappingPaths(_))
+    ));
+    assert!(matches!(
+        rollback_to_iteration(&missing_parent_to_out, "run-trav", 1, &out),
+        Err(StateError::OverlappingPaths(_))
+    ));
+
+    let nested_via_missing = root.join("out").join("sub").join("..").join("nested");
+    assert!(matches!(
+        snapshot_iteration(&nested_via_missing, "run-trav", 1, &out),
+        Err(StateError::OverlappingPaths(_))
+    ));
+    assert!(matches!(
+        rollback_to_iteration(&nested_via_missing, "run-trav", 1, &out),
+        Err(StateError::OverlappingPaths(_))
+    ));
+
+    // Traversal on the workspace side must also fail closed during rollback.
+    assert!(matches!(
+        rollback_to_iteration(&out, "run-trav", 1, &missing_parent_to_out),
+        Err(StateError::OverlappingPaths(_))
+    ));
+    Ok(())
+}

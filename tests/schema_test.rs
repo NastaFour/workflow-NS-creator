@@ -183,3 +183,48 @@ fn skill_frontmatter_rejects_duplicates_block_scalars_and_bash_variants() {
         "---\nname: demo-flow\ndescription: \"Ok\"\nallowed-tools: [Read, \"Bash(node:*)\"]\n---\n";
     assert!(validate_skill_frontmatter(valid_flow, "demo-flow").is_ok());
 }
+
+#[test]
+fn skill_frontmatter_rejects_column_zero_quoted_keys_escapes_and_multi_token_quotes() {
+    for bad_tools in [
+        // (a) Column-0 YAML block sequence items
+        "allowed-tools:\n- Read\n- Bash",
+        "allowed-tools:\n- Read\n-\tBash(*)",
+        // (b) Quoted / spaced YAML keys
+        "\"allowed-tools\": Bash",
+        "'allowed-tools': Bash",
+        "allowed-tools : Bash",
+        "\"allowed-tools\":\n- Read\n- Bash",
+        // (c) Double-quoted YAML escapes
+        "allowed-tools: \"\\u0042ash\"",
+        "allowed-tools: \"\\x42ash\"",
+        "allowed-tools: \"\\U00000042ash\"",
+        "allowed-tools: \"Read\\t\\u0042ash(*)\"",
+        // (d) Quoted multi-token values
+        "allowed-tools: \"Read Bash\"",
+        "allowed-tools: \"Read, Bash(*)\"",
+        "allowed-tools:\n- \"Read, Bash(*)\"",
+        "allowed-tools:\n  - \"Read Bash\"",
+        "allowed-tools: \"Read \\\"Bash\\\"\"",
+    ] {
+        let fm = format!("---\nname: demo-flow\ndescription: \"Ok\"\n{bad_tools}\n---\n");
+        assert!(
+            validate_skill_frontmatter(&fm, "demo-flow").is_err(),
+            "expected error for `{bad_tools}`"
+        );
+    }
+
+    // (e) Valid read-only quoted / column-0 variants
+    for good_tools in [
+        "\"allowed-tools\":\n- Read\n- Glob",
+        "'allowed-tools':\n- Read\n- \"Bash(node:*)\"",
+        "allowed-tools : \"Read, Glob\"",
+        "allowed-tools:\n- Read\n- \"Read, Bash(node:*)\"",
+    ] {
+        let fm = format!("---\nname: demo-flow\ndescription: \"Ok\"\n{good_tools}\n---\n");
+        assert!(
+            validate_skill_frontmatter(&fm, "demo-flow").is_ok(),
+            "expected ok for `{good_tools}`"
+        );
+    }
+}

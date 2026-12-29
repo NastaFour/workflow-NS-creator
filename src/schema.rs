@@ -546,19 +546,219 @@ fn strip_matching_quotes(s: &str) -> &str {
     trimmed
 }
 
+fn decode_yaml_hex_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    digits: usize,
+    prefix: char,
+    out: &mut String,
+) {
+    let mut hex = String::with_capacity(digits);
+    for _ in 0..digits {
+        match chars.next() {
+            Some(c) => hex.push(c),
+            None => break,
+        }
+    }
+    if hex.len() == digits && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        if let Ok(code) = u32::from_str_radix(&hex, 16) {
+            if let Some(ch) = char::from_u32(code) {
+                out.push(ch);
+                return;
+            }
+        }
+    }
+    out.push('\\');
+    out.push(prefix);
+    out.push_str(&hex);
+}
+
+fn decode_yaml_double_quoted(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('x') => decode_yaml_hex_escape(&mut chars, 2, 'x', &mut out),
+            Some('u') => decode_yaml_hex_escape(&mut chars, 4, 'u', &mut out),
+            Some('U') => decode_yaml_hex_escape(&mut chars, 8, 'U', &mut out),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn decode_yaml_single_quoted(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' && chars.peek() == Some(&'\'') {
+            let _ = chars.next();
+            out.push('\'');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn unquote_yaml_scalar(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2 {
+        let bytes = trimmed.as_bytes();
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if first == b'"' && last == b'"' {
+            return decode_yaml_double_quoted(&trimmed[1..trimmed.len() - 1]);
+        }
+        if first == b'\'' && last == b'\'' {
+            return decode_yaml_single_quoted(&trimmed[1..trimmed.len() - 1]);
+        }
+    }
+    trimmed.to_string()
+}
+
+fn split_yaml_key_value(line: &str) -> Option<(String, &str)> {
+    let mut in_quote: Option<char> = None;
+    let mut chars = line.char_indices().peekable();
+    let mut colon_idx: Option<usize> = None;
+
+    while let Some((idx, ch)) = chars.next() {
+        match in_quote {
+            Some('"') => {
+                if ch == '\\' {
+                    let _ = chars.next();
+                } else if ch == '"' {
+                    in_quote = None;
+                }
+            }
+            Some('\'') => {
+                if ch == '\'' {
+                    if let Some(&(_, '\'')) = chars.peek() {
+                        let _ = chars.next();
+                    } else {
+                        in_quote = None;
+                    }
+                }
+            }
+            Some(_) => {
+                in_quote = None;
+            }
+            None => match ch {
+                '"' | '\'' => in_quote = Some(ch),
+                ':' => {
+                    colon_idx = Some(idx);
+                    break;
+                }
+                _ => {}
+            },
+        }
+    }
+
+    let idx = colon_idx?;
+    let raw_key = line[..idx].trim();
+    if raw_key.is_empty() {
+        return None;
+    }
+    let key = unquote_yaml_scalar(raw_key).trim().to_string();
+    Some((key, &line[idx + 1..]))
+}
+
+fn split_tool_tokens_plain(raw: &str, tokens: &mut Vec<String>) {
+    let mut cur = String::new();
+    let mut paren_depth: usize = 0;
+
+    for ch in raw.chars() {
+        match ch {
+            '(' => {
+                paren_depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            '[' | ']' | ',' if paren_depth == 0 => {
+                let tok = strip_matching_quotes(&cur).trim();
+                if !tok.is_empty() {
+                    tokens.push(tok.to_string());
+                }
+                cur.clear();
+            }
+            c if c.is_whitespace() && paren_depth == 0 => {
+                let tok = strip_matching_quotes(&cur).trim();
+                if !tok.is_empty() {
+                    tokens.push(tok.to_string());
+                }
+                cur.clear();
+            }
+            c => cur.push(c),
+        }
+    }
+
+    let tok = strip_matching_quotes(&cur).trim();
+    if !tok.is_empty() {
+        tokens.push(tok.to_string());
+    }
+}
+
+fn flush_allowed_tool_segment(cur: &mut String, tokens: &mut Vec<String>) {
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        let decoded = unquote_yaml_scalar(trimmed);
+        if !decoded.trim().is_empty() {
+            split_tool_tokens_plain(&decoded, tokens);
+        }
+    }
+    cur.clear();
+}
+
 fn parse_allowed_tool_tokens(raw: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_quote: Option<char> = None;
     let mut paren_depth: usize = 0;
+    let mut chars = raw.chars().peekable();
 
-    for ch in raw.chars() {
+    while let Some(ch) = chars.next() {
         match in_quote {
-            Some(q) => {
+            Some('"') => {
                 cur.push(ch);
-                if ch == q {
+                if ch == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        cur.push(escaped);
+                    }
+                } else if ch == '"' {
                     in_quote = None;
                 }
+            }
+            Some('\'') => {
+                cur.push(ch);
+                if ch == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        if let Some(next_q) = chars.next() {
+                            cur.push(next_q);
+                        }
+                    } else {
+                        in_quote = None;
+                    }
+                }
+            }
+            Some(_) => {
+                cur.push(ch);
+                in_quote = None;
             }
             None => match ch {
                 '"' | '\'' => {
@@ -574,28 +774,17 @@ fn parse_allowed_tool_tokens(raw: &str) -> Vec<String> {
                     cur.push(ch);
                 }
                 '[' | ']' | ',' if paren_depth == 0 => {
-                    let tok = strip_matching_quotes(&cur).trim();
-                    if !tok.is_empty() {
-                        tokens.push(tok.to_string());
-                    }
-                    cur.clear();
+                    flush_allowed_tool_segment(&mut cur, &mut tokens);
                 }
                 c if c.is_whitespace() && paren_depth == 0 => {
-                    let tok = strip_matching_quotes(&cur).trim();
-                    if !tok.is_empty() {
-                        tokens.push(tok.to_string());
-                    }
-                    cur.clear();
+                    flush_allowed_tool_segment(&mut cur, &mut tokens);
                 }
                 c => cur.push(c),
             },
         }
     }
 
-    let tok = strip_matching_quotes(&cur).trim();
-    if !tok.is_empty() {
-        tokens.push(tok.to_string());
-    }
+    flush_allowed_tool_segment(&mut cur, &mut tokens);
     tokens
 }
 
@@ -625,69 +814,84 @@ pub fn validate_skill_frontmatter(content: &str, expected_slug: &str) -> Result<
     let mut allowed_tools_seen = false;
     let mut allowed_tools_parts: Vec<String> = Vec::new();
     let mut in_allowed_tools_block = false;
+    let mut block_key_indent: usize = 0;
     let mut closed = false;
 
     for line in lines {
-        if line.trim() == "---" {
+        let line_trimmed = line.trim();
+        if line_trimmed == "---" {
             closed = true;
             break;
         }
 
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+
         if in_allowed_tools_block {
-            if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            if line_trimmed.is_empty() || line_trimmed.starts_with('#') {
                 continue;
             }
-            if line.starts_with(' ') || line.starts_with('\t') {
-                let item_line = line.trim();
-                if let Some(after_dash) = item_line.strip_prefix('-') {
-                    if after_dash.is_empty() || after_dash.starts_with(|c: char| c.is_whitespace())
-                    {
-                        allowed_tools_parts.push(after_dash.trim().to_string());
-                        continue;
-                    }
+            let is_seq_item = line_trimmed.starts_with('-')
+                && (line_trimmed.len() == 1 || line_trimmed.as_bytes()[1].is_ascii_whitespace());
+            if is_seq_item {
+                let after_dash = line_trimmed[1..].trim();
+                if !after_dash.is_empty() {
+                    allowed_tools_parts.push(after_dash.to_string());
                 }
-                allowed_tools_parts.push(item_line.to_string());
+                continue;
+            }
+            if indent > block_key_indent {
+                allowed_tools_parts.push(line_trimmed.to_string());
                 continue;
             }
             in_allowed_tools_block = false;
         }
 
-        if line.starts_with(' ') || line.starts_with('\t') {
+        if indent > 0 {
             continue;
         }
 
-        if let Some(rest) = line.strip_prefix("name:") {
-            if name.is_some() {
-                return Err(SchemaError::InvalidSkillFrontmatter(
-                    "duplicate top-level key `name`".to_string(),
-                ));
+        let Some((key, rest)) = split_yaml_key_value(line) else {
+            continue;
+        };
+
+        match key.as_str() {
+            "name" => {
+                if name.is_some() {
+                    return Err(SchemaError::InvalidSkillFrontmatter(
+                        "duplicate top-level key `name`".to_string(),
+                    ));
+                }
+                name = Some(strip_matching_quotes(rest).trim().to_string());
             }
-            name = Some(strip_matching_quotes(rest).trim().to_string());
-        } else if let Some(rest) = line.strip_prefix("description:") {
-            if description.is_some() {
-                return Err(SchemaError::InvalidSkillFrontmatter(
-                    "duplicate top-level key `description`".to_string(),
-                ));
+            "description" => {
+                if description.is_some() {
+                    return Err(SchemaError::InvalidSkillFrontmatter(
+                        "duplicate top-level key `description`".to_string(),
+                    ));
+                }
+                let raw_desc = rest.trim();
+                if matches!(raw_desc, ">" | "|" | ">-" | "|-" | ">+" | "|+") {
+                    return Err(SchemaError::InvalidSkillFrontmatter(format!(
+                        "block scalar indicator `{raw_desc}` is forbidden in `description`"
+                    )));
+                }
+                description = Some(strip_matching_quotes(raw_desc).to_string());
             }
-            let raw_desc = rest.trim();
-            if matches!(raw_desc, ">" | "|" | ">-" | "|-" | ">+" | "|+") {
-                return Err(SchemaError::InvalidSkillFrontmatter(format!(
-                    "block scalar indicator `{raw_desc}` is forbidden in `description`"
-                )));
+            "allowed-tools" => {
+                if allowed_tools_seen {
+                    return Err(SchemaError::InvalidSkillFrontmatter(
+                        "duplicate top-level key `allowed-tools`".to_string(),
+                    ));
+                }
+                allowed_tools_seen = true;
+                in_allowed_tools_block = true;
+                block_key_indent = indent;
+                let inline = rest.trim();
+                if !inline.is_empty() {
+                    allowed_tools_parts.push(inline.to_string());
+                }
             }
-            description = Some(strip_matching_quotes(raw_desc).to_string());
-        } else if let Some(rest) = line.strip_prefix("allowed-tools:") {
-            if allowed_tools_seen {
-                return Err(SchemaError::InvalidSkillFrontmatter(
-                    "duplicate top-level key `allowed-tools`".to_string(),
-                ));
-            }
-            allowed_tools_seen = true;
-            in_allowed_tools_block = true;
-            let inline = rest.trim();
-            if !inline.is_empty() {
-                allowed_tools_parts.push(inline.to_string());
-            }
+            _ => {}
         }
     }
 
