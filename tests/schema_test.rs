@@ -234,6 +234,7 @@ fn skill_frontmatter_rejects_yaml12_escapes_multiline_scalars_and_double_wrapped
     for bad_tools in [
         // YAML 1.2 whitespace / control escapes
         "allowed-tools: \"Bash\\ (*)\"",
+        "allowed-tools: \"Bash\\\t(*)\"",
         "allowed-tools: \"Bash(\\ *)\"",
         "allowed-tools: \"Bash(\\v*)\"",
         "allowed-tools: \"Bash(\\f*)\"",

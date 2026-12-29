@@ -584,7 +584,7 @@ fn decode_yaml_double_quoted(inner: &str) -> String {
             Some('0') => out.push('\0'),
             Some('a') => out.push('\x07'),
             Some('b') => out.push('\x08'),
-            Some('t') => out.push('\t'),
+            Some('t') | Some('\t') => out.push('\t'),
             Some('n') => out.push('\n'),
             Some('v') => out.push('\x0B'),
             Some('f') => out.push('\x0C'),

@@ -138,25 +138,27 @@ fn advisory_mutex_concurrent_threads_allow_exactly_one_winner(
             barrier.wait();
             let run_id = format!("race-run-{idx}");
             match AdvisoryMutex::acquire(&root, "race-mutex", &run_id, 60) {
-                Ok(guard) => {
-                    // Hold briefly so contenders observe the active lock.
-                    std::thread::sleep(Duration::from_millis(80));
-                    guard.release();
-                    true
-                }
-                Err(PreviewError::MutexBusy { .. }) => false,
-                Err(_) => false,
+                Ok(guard) => Ok(Some(guard)),
+                Err(PreviewError::MutexBusy { .. }) => Ok(None),
+                Err(err) => Err(err.to_string()),
             }
         }));
     }
 
-    let mut winners = 0usize;
+    let mut winners = Vec::new();
     for handle in handles {
-        if handle.join().map_err(|_| "worker thread panicked")? {
-            winners += 1;
+        if let Some(guard) = handle.join().map_err(|_| "worker thread panicked")?? {
+            winners.push(guard);
         }
     }
-    assert_eq!(winners, 1, "expected exactly 1 concurrent mutex winner");
+    assert_eq!(
+        winners.len(),
+        1,
+        "expected exactly 1 concurrent mutex winner"
+    );
+    for guard in winners {
+        guard.release();
+    }
     Ok(())
 }
 
