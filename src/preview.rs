@@ -305,8 +305,8 @@ fn terminate_pid_best_effort(pid: u32, expected_creation_time: &str) -> Result<b
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        GetExitCodeProcess, OpenProcess, TerminateProcess, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     };
 
     if pid == 0 || pid == std::process::id() {
@@ -337,11 +337,18 @@ fn terminate_pid_best_effort(pid: u32, expected_creation_time: &str) -> Result<b
                     return Err(PreviewError::Io(err));
                 }
                 let created = query_win32_creation_time_from_handle(probe);
+                let Some(created) = created else {
+                    const STILL_ACTIVE_CODE: u32 = 259;
+                    let mut code: u32 = 0;
+                    let exit_ok = GetExitCodeProcess(probe, &mut code);
+                    CloseHandle(probe);
+                    if exit_ok == 0 || code == STILL_ACTIVE_CODE {
+                        return Err(PreviewError::Io(err));
+                    }
+                    return Ok(false);
+                };
                 CloseHandle(probe);
-                let created_matches = created
-                    .map(|c| c.to_string() == expected_creation_time)
-                    .unwrap_or(false);
-                if !created_matches {
+                if created.to_string() != expected_creation_time {
                     return Ok(false);
                 }
                 return Err(PreviewError::Io(err));
@@ -504,27 +511,86 @@ impl ContainedChild {
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
         use windows_sys::Win32::System::Threading::{
             CreateProcessW, ResumeThread, TerminateProcess, CREATE_SUSPENDED,
-            CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+            CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
+            STARTF_USESTDHANDLES, STARTUPINFOEXW,
         };
 
-        let mut cmdline_w = encode_windows_cmdline(exe, args);
-        let env_w = encode_windows_env_block(scrub_secret_env_vars(std::env::vars()));
+        if exe.contains('\0') {
+            return Err(PreviewError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "executable path contains interior NUL byte",
+            )));
+        }
+        if args.iter().any(|arg| arg.contains('\0')) {
+            return Err(PreviewError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "command argument contains interior NUL byte",
+            )));
+        }
         let mut workdir_w: Vec<u16> = workdir.as_os_str().encode_wide().collect();
+        if workdir_w.contains(&0) {
+            return Err(PreviewError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "working directory contains interior NUL byte",
+            )));
+        }
         workdir_w.push(0);
 
+        let env_vars = scrub_secret_env_vars(std::env::vars());
+        let mut cmdline_w =
+            if let Some(batch_path) = resolve_windows_batch_target(exe, workdir, &env_vars) {
+                if batch_path.as_os_str().encode_wide().any(|u| u == 0) {
+                    return Err(PreviewError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "batch script path contains interior NUL byte",
+                    )));
+                }
+                let comspec = env_vars
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("COMSPEC"))
+                    .map(|(_, v)| v.as_str())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("cmd.exe");
+                if comspec.contains('\0') {
+                    return Err(PreviewError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "COMSPEC contains interior NUL byte",
+                    )));
+                }
+                encode_windows_cmd_batch_cmdline(comspec, &batch_path, args)
+            } else {
+                encode_windows_cmdline(exe, args)
+            };
+        let env_w = encode_windows_env_block(env_vars);
+
+        let creation_flags = CREATE_UNICODE_ENVIRONMENT
+            | EXTENDED_STARTUPINFO_PRESENT
+            | if kill_on_cleanup { CREATE_SUSPENDED } else { 0 };
+
+        // Serialize inheritable handle creation and CreateProcessW so concurrent spawns
+        // cannot observe each other's inheritable handles.
+        let _spawn_guard = win32_spawn_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let std_handles = open_inheritable_nul_handles()?;
-        let creation_flags =
-            CREATE_UNICODE_ENVIRONMENT | if kill_on_cleanup { CREATE_SUSPENDED } else { 0 };
+        let handle_list: [HANDLE; 3] = [
+            std_handles.stdin as HANDLE,
+            std_handles.stdout as HANDLE,
+            std_handles.stderr as HANDLE,
+        ];
+        let mut attr_list = ProcThreadAttributeListGuard::new_with_handle_list(&handle_list)?;
 
         // SAFETY: All pointers reference live buffers for the duration of CreateProcessW.
+        // `handle_list` and `std_handles` outlive `attr_list` and CreateProcessW.
         // Handles returned in `pi` are owned by this function and closed on every path.
         unsafe {
-            let mut si: STARTUPINFOW = std::mem::zeroed();
-            si.cb = size_of::<STARTUPINFOW>() as u32;
-            si.dwFlags = STARTF_USESTDHANDLES;
-            si.hStdInput = std_handles.stdin as HANDLE;
-            si.hStdOutput = std_handles.stdout as HANDLE;
-            si.hStdError = std_handles.stderr as HANDLE;
+            let mut si_ex: STARTUPINFOEXW = std::mem::zeroed();
+            si_ex.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+            si_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            si_ex.StartupInfo.hStdInput = std_handles.stdin as HANDLE;
+            si_ex.StartupInfo.hStdOutput = std_handles.stdout as HANDLE;
+            si_ex.StartupInfo.hStdError = std_handles.stderr as HANDLE;
+            si_ex.lpAttributeList = attr_list.as_ptr();
 
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let ok = CreateProcessW(
@@ -536,12 +602,20 @@ impl ContainedChild {
                 creation_flags,
                 env_w.as_ptr() as *const std::ffi::c_void,
                 workdir_w.as_ptr(),
-                &si,
+                &si_ex.StartupInfo,
                 &mut pi,
             );
+            // Capture GetLastError immediately before closing handles can clobber it.
+            let create_err = if ok == 0 {
+                Some(std::io::Error::last_os_error())
+            } else {
+                None
+            };
+            drop(attr_list);
             drop(std_handles);
-            if ok == 0 {
-                return Err(PreviewError::Io(std::io::Error::last_os_error()));
+            drop(_spawn_guard);
+            if let Some(err) = create_err {
+                return Err(PreviewError::Io(err));
             }
 
             let job_handle = if kill_on_cleanup {
@@ -689,6 +763,208 @@ impl Drop for ContainedChild {
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn win32_spawn_lock() -> &'static std::sync::Mutex<()> {
+    static WIN32_SPAWN_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    WIN32_SPAWN_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+#[cfg(windows)]
+struct ProcThreadAttributeListGuard {
+    // `u64` backing ensures 8-byte alignment for PROC_THREAD_ATTRIBUTE_LIST.
+    buffer: Vec<u64>,
+    initialized: bool,
+}
+
+#[cfg(windows)]
+impl ProcThreadAttributeListGuard {
+    fn new_with_handle_list(
+        handles: &[windows_sys::Win32::Foundation::HANDLE],
+    ) -> Result<Self, PreviewError> {
+        use windows_sys::Win32::System::Threading::{
+            InitializeProcThreadAttributeList, UpdateProcThreadAttribute,
+            LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        };
+
+        let mut size: usize = 0;
+        // SAFETY: Query required buffer size with a null attribute list pointer.
+        unsafe {
+            let _ = InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+        }
+        if size == 0 {
+            return Err(PreviewError::Io(std::io::Error::last_os_error()));
+        }
+        let words = size.div_ceil(std::mem::size_of::<u64>());
+        let mut buffer = vec![0u64; words];
+        let list_ptr = buffer.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+
+        // SAFETY: `buffer` is aligned and sized to at least `size` bytes.
+        let init_ok = unsafe { InitializeProcThreadAttributeList(list_ptr, 1, 0, &mut size) };
+        if init_ok == 0 {
+            return Err(PreviewError::Io(std::io::Error::last_os_error()));
+        }
+
+        let guard = Self {
+            buffer,
+            initialized: true,
+        };
+
+        // SAFETY: `list_ptr` is initialized; caller guarantees `handles` outlives `guard`.
+        let update_ok = unsafe {
+            UpdateProcThreadAttribute(
+                list_ptr,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                handles.as_ptr() as *const std::ffi::c_void,
+                std::mem::size_of_val(handles),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        if update_ok == 0 {
+            return Err(PreviewError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(guard)
+    }
+
+    fn as_ptr(&mut self) -> windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.buffer.as_mut_ptr()
+            as windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcThreadAttributeListGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            use windows_sys::Win32::System::Threading::{
+                DeleteProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+            };
+            // SAFETY: `initialized` is true only after InitializeProcThreadAttributeList succeeded.
+            unsafe {
+                DeleteProcThreadAttributeList(
+                    self.buffer.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST
+                );
+            }
+            self.initialized = false;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn resolve_windows_batch_target(
+    exe: &str,
+    workdir: &Path,
+    env_vars: &[(String, String)],
+) -> Option<PathBuf> {
+    let lower = exe.to_ascii_lowercase();
+    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        return Some(PathBuf::from(exe));
+    }
+    if Path::new(exe).extension().is_some() || exe.contains('/') || exe.contains('\\') {
+        return None;
+    }
+
+    let mut search_dirs = Vec::new();
+    search_dirs.push(workdir.to_path_buf());
+    if let Some((_, path_val)) = env_vars
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+    {
+        for dir in std::env::split_paths(path_val) {
+            if !dir.as_os_str().is_empty() {
+                search_dirs.push(dir);
+            }
+        }
+    }
+
+    for dir in search_dirs {
+        if dir.join(format!("{exe}.exe")).is_file() || dir.join(format!("{exe}.com")).is_file() {
+            return None;
+        }
+        let cmd_candidate = dir.join(format!("{exe}.cmd"));
+        if cmd_candidate.is_file() {
+            return Some(cmd_candidate);
+        }
+        let bat_candidate = dir.join(format!("{exe}.bat"));
+        if bat_candidate.is_file() {
+            return Some(bat_candidate);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn append_windows_cmd_batch_arg(out: &mut String, arg: &str) {
+    let needs_quotes = arg.is_empty()
+        || arg.chars().any(|c| {
+            matches!(
+                c,
+                ' ' | '\t'
+                    | '"'
+                    | '&'
+                    | '|'
+                    | '<'
+                    | '>'
+                    | '^'
+                    | '('
+                    | ')'
+                    | ';'
+                    | ','
+                    | '='
+                    | '%'
+                    | '!'
+            )
+        });
+    if !needs_quotes {
+        out.push_str(arg);
+        return;
+    }
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+}
+
+#[cfg(windows)]
+fn encode_windows_cmd_batch_cmdline(comspec: &str, batch_path: &Path, args: &[String]) -> Vec<u16> {
+    let mut inner = String::new();
+    let batch_str = batch_path.to_string_lossy();
+    append_windows_cmd_batch_arg(&mut inner, &batch_str);
+    for arg in args {
+        inner.push(' ');
+        append_windows_cmd_batch_arg(&mut inner, arg);
+    }
+
+    let mut cmd = String::new();
+    append_windows_cmdline_arg(&mut cmd, comspec);
+    cmd.push_str(" /d /s /c \"");
+    cmd.push_str(&inner);
+    cmd.push('"');
+    let mut wide: Vec<u16> = cmd.encode_utf16().collect();
+    wide.push(0);
+    wide
 }
 
 #[cfg(windows)]
@@ -1004,7 +1280,97 @@ pub fn read_log_deltas(
     Ok(deltas)
 }
 
+struct GuardFileLock {
+    _file: fs::File,
+}
+
+impl GuardFileLock {
+    fn acquire(path: &Path, mutex_name: &str, timeout: Duration) -> Result<Self, PreviewError> {
+        let deadline = Instant::now() + timeout;
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+            loop {
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .share_mode(0)
+                    .open(path)
+                {
+                    Ok(file) => return Ok(Self { _file: file }),
+                    Err(err)
+                        if (err.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+                            || err.kind() == std::io::ErrorKind::PermissionDenied)
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+                        return Err(PreviewError::MutexBusy {
+                            mutex_name: mutex_name.to_string(),
+                            owner_pid: 0,
+                        });
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?;
+            let fd = file.as_raw_fd();
+            loop {
+                // SAFETY: `fd` belongs to the live `file` for the duration of this loop.
+                let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    return Ok(Self { _file: file });
+                }
+                let err = std::io::Error::last_os_error();
+                let raw = err.raw_os_error();
+                if raw == Some(libc::EINTR) {
+                    continue;
+                }
+                if matches!(raw, Some(libc::EWOULDBLOCK) | Some(libc::EAGAIN)) {
+                    if Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    return Err(PreviewError::MutexBusy {
+                        mutex_name: mutex_name.to_string(),
+                        owner_pid: 0,
+                    });
+                }
+                return Err(err.into());
+            }
+        }
+
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (path, mutex_name, deadline);
+            Err(PreviewError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "advisory guard lock unsupported on this platform",
+            )))
+        }
+    }
+}
+
 pub struct AdvisoryMutex {
+    guard_path: PathBuf,
+    mutex_name: String,
     lock_path: PathBuf,
     pid: u32,
     run_id: String,
@@ -1032,7 +1398,34 @@ impl AdvisoryMutex {
 
         let locks_dir = appdata_dir.join("WorkflowCreator").join("locks");
         fs::create_dir_all(&locks_dir)?;
+        let guard_path = locks_dir.join(format!(".{mutex_name}.guard"));
         let lock_path = locks_dir.join(format!("{mutex_name}.lock.json"));
+
+        let _guard = GuardFileLock::acquire(&guard_path, mutex_name, Duration::from_secs(5))?;
+
+        match fs::read(&lock_path) {
+            Ok(bytes) => {
+                if let Ok(raw) = std::str::from_utf8(&bytes) {
+                    if let Ok(existing) = serde_json::from_str::<MutexLockRecord>(raw) {
+                        let expired =
+                            is_lock_expired(existing.acquired_at_ms, existing.ttl_ms, now_ms());
+                        let alive = is_process_alive_with_creation_time(
+                            existing.pid,
+                            &existing.process_creation_time,
+                        );
+                        if !expired && alive {
+                            return Err(PreviewError::MutexBusy {
+                                mutex_name: mutex_name.to_string(),
+                                owner_pid: existing.pid,
+                            });
+                        }
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {}
+        }
+
         let pid = std::process::id();
         let nonce = generate_nonce()?;
         let record = MutexLockRecord {
@@ -1057,157 +1450,24 @@ impl AdvisoryMutex {
             tmp_file.sync_all()?;
         }
 
-        for attempt in 0..8 {
-            match fs::hard_link(&tmp_path, &lock_path) {
-                Ok(()) => {
-                    return Ok(Self {
-                        lock_path,
-                        pid,
-                        run_id: run_id.to_string(),
-                        nonce,
-                        released: false,
-                    });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let mut parsed_existing: Option<MutexLockRecord> = None;
-                    let mut vanished = false;
-                    for retry in 0..5 {
-                        match fs::read_to_string(&lock_path) {
-                            Ok(raw) if !raw.trim().is_empty() => {
-                                if let Ok(existing) = serde_json::from_str::<MutexLockRecord>(&raw)
-                                {
-                                    parsed_existing = Some(existing);
-                                    break;
-                                }
-                            }
-                            Err(read_err) if read_err.kind() == std::io::ErrorKind::NotFound => {
-                                vanished = true;
-                                break;
-                            }
-                            _ => {}
-                        }
-                        if retry < 4 {
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                    }
-
-                    if vanished {
-                        continue;
-                    }
-
-                    if let Some(ref existing) = parsed_existing {
-                        let expired =
-                            is_lock_expired(existing.acquired_at_ms, existing.ttl_ms, now_ms());
-                        let alive = is_process_alive_with_creation_time(
-                            existing.pid,
-                            &existing.process_creation_time,
-                        );
-                        if !expired && alive {
-                            return Err(PreviewError::MutexBusy {
-                                mutex_name: mutex_name.to_string(),
-                                owner_pid: existing.pid,
-                            });
-                        }
-                    }
-
-                    if attempt < 7 {
-                        let reclaim_path = locks_dir.join(format!(".{mutex_name}.reclaim"));
-                        let reclaim_nonce = generate_nonce()?;
-                        let reclaim_tmp = locks_dir
-                            .join(format!(".{mutex_name}.reclaim.{pid}.{reclaim_nonce}.tmp"));
-                        let _reclaim_tmp_guard = RemoveOnDrop(reclaim_tmp.clone());
-                        {
-                            let mut f = OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .open(&reclaim_tmp)?;
-                            let _ = writeln!(f, "{pid}:{reclaim_nonce}");
-                            f.sync_all()?;
-                        }
-                        match fs::hard_link(&reclaim_tmp, &reclaim_path) {
-                            Ok(()) => {
-                                let _reclaim_guard = RemoveOnDrop(reclaim_path.clone());
-                                let re_read_raw = match fs::read_to_string(&lock_path) {
-                                    Ok(raw) => raw,
-                                    Err(read_err)
-                                        if read_err.kind() == std::io::ErrorKind::NotFound =>
-                                    {
-                                        drop(_reclaim_guard);
-                                        continue;
-                                    }
-                                    Err(read_err) => return Err(read_err.into()),
-                                };
-
-                                if let Ok(re_read) =
-                                    serde_json::from_str::<MutexLockRecord>(&re_read_raw)
-                                {
-                                    let expired = is_lock_expired(
-                                        re_read.acquired_at_ms,
-                                        re_read.ttl_ms,
-                                        now_ms(),
-                                    );
-                                    let alive = is_process_alive_with_creation_time(
-                                        re_read.pid,
-                                        &re_read.process_creation_time,
-                                    );
-                                    let still_stale = expired || !alive;
-                                    let identity_matches_or_stale = match parsed_existing.as_ref() {
-                                        Some(prev) => {
-                                            (re_read.nonce == prev.nonce
-                                                && re_read.pid == prev.pid
-                                                && re_read.run_id == prev.run_id)
-                                                || still_stale
-                                        }
-                                        None => still_stale,
-                                    };
-                                    if !still_stale || !identity_matches_or_stale {
-                                        drop(_reclaim_guard);
-                                        return Err(PreviewError::MutexBusy {
-                                            mutex_name: mutex_name.to_string(),
-                                            owner_pid: re_read.pid,
-                                        });
-                                    }
-                                }
-
-                                let stale_nonce = generate_nonce()?;
-                                let stale_path = locks_dir
-                                    .join(format!(".{mutex_name}.stale.{pid}.{stale_nonce}"));
-                                if fs::rename(&lock_path, &stale_path).is_ok() {
-                                    let _ = fs::remove_file(&stale_path);
-                                }
-                                drop(_reclaim_guard);
-                                continue;
-                            }
-                            Err(reclaim_err)
-                                if reclaim_err.kind() == std::io::ErrorKind::AlreadyExists =>
-                            {
-                                let reclaim_is_stale = fs::metadata(&reclaim_path)
-                                    .and_then(|m| m.modified())
-                                    .ok()
-                                    .and_then(|modified| modified.elapsed().ok())
-                                    .map(|age| age > Duration::from_secs(5))
-                                    .unwrap_or(false);
-                                if reclaim_is_stale {
-                                    let _ = fs::remove_file(&reclaim_path);
-                                }
-                                std::thread::sleep(Duration::from_millis(20));
-                                continue;
-                            }
-                            Err(reclaim_err) => return Err(reclaim_err.into()),
-                        }
-                    }
-                    return Err(PreviewError::MutexBusy {
-                        mutex_name: mutex_name.to_string(),
-                        owner_pid: 0,
-                    });
-                }
-                Err(err) => return Err(err.into()),
+        if let Err(rename_err) = fs::rename(&tmp_path, &lock_path) {
+            if lock_path.exists() {
+                let _ = fs::remove_file(&lock_path);
+                fs::rename(&tmp_path, &lock_path)?;
+            } else {
+                return Err(rename_err.into());
             }
         }
 
-        Err(PreviewError::MutexBusy {
+        drop(_guard);
+        Ok(Self {
+            guard_path,
             mutex_name: mutex_name.to_string(),
-            owner_pid: 0,
+            lock_path,
+            pid,
+            run_id: run_id.to_string(),
+            nonce,
+            released: false,
         })
     }
 
@@ -1220,10 +1480,19 @@ impl AdvisoryMutex {
             return;
         }
         self.released = true;
-        if let Ok(raw) = fs::read_to_string(&self.lock_path) {
-            if let Ok(rec) = serde_json::from_str::<MutexLockRecord>(&raw) {
-                if rec.nonce == self.nonce && rec.pid == self.pid && rec.run_id == self.run_id {
-                    let _ = fs::remove_file(&self.lock_path);
+        if let Ok(_guard) =
+            GuardFileLock::acquire(&self.guard_path, &self.mutex_name, Duration::from_secs(2))
+        {
+            if let Ok(bytes) = fs::read(&self.lock_path) {
+                if let Ok(raw) = std::str::from_utf8(&bytes) {
+                    if let Ok(rec) = serde_json::from_str::<MutexLockRecord>(raw) {
+                        if rec.nonce == self.nonce
+                            && rec.pid == self.pid
+                            && rec.run_id == self.run_id
+                        {
+                            let _ = fs::remove_file(&self.lock_path);
+                        }
+                    }
                 }
             }
         }

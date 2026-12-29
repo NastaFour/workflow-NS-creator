@@ -340,3 +340,177 @@ fn kill_on_cleanup_false_leaves_process_alive_and_reap_cleans_lease(
         .exists());
     Ok(())
 }
+
+#[test]
+fn advisory_mutex_expired_owner_cleanup_race_never_evicts_live_winner(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let expired_owner = AdvisoryMutex::acquire(temp.path(), "expired-race-mutex", "owner-old", 0)?;
+    std::thread::sleep(Duration::from_millis(15));
+
+    let root = Arc::new(temp.path().to_path_buf());
+    let contenders = 8usize;
+    let barrier = Arc::new(Barrier::new(contenders + 1));
+
+    let release_barrier = Arc::clone(&barrier);
+    let release_thread = std::thread::spawn(move || {
+        release_barrier.wait();
+        expired_owner.release();
+    });
+
+    let mut handles = Vec::with_capacity(contenders);
+    for idx in 0..contenders {
+        let root = Arc::clone(&root);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let run_id = format!("expired-winner-{idx}");
+            match AdvisoryMutex::acquire(&root, "expired-race-mutex", &run_id, 60) {
+                Ok(guard) => {
+                    std::thread::sleep(Duration::from_millis(80));
+                    let lock_path = root
+                        .join("WorkflowCreator")
+                        .join("locks")
+                        .join("expired-race-mutex.lock.json");
+                    let raw = fs::read_to_string(&lock_path).ok();
+                    let parsed: Option<serde_json::Value> =
+                        raw.and_then(|s| serde_json::from_str(&s).ok());
+                    let still_owner = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("run_id"))
+                        .and_then(|v| v.as_str())
+                        == Some(run_id.as_str());
+                    guard.release();
+                    if still_owner {
+                        "won"
+                    } else {
+                        "lost_ownership"
+                    }
+                }
+                Err(PreviewError::MutexBusy { .. }) => "busy",
+                Err(_) => "other_error",
+            }
+        }));
+    }
+
+    release_thread
+        .join()
+        .map_err(|_| "release thread panicked")?;
+
+    let mut winners = 0usize;
+    let mut busy = 0usize;
+    let mut unexpected = Vec::new();
+    for handle in handles {
+        match handle.join().map_err(|_| "worker thread panicked")? {
+            "won" => winners += 1,
+            "busy" => busy += 1,
+            other => unexpected.push(other),
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "unexpected thread outcomes: {unexpected:?}"
+    );
+    assert_eq!(
+        winners, 1,
+        "expected exactly 1 winner after expired owner race"
+    );
+    assert_eq!(
+        busy,
+        contenders - 1,
+        "expected all other contenders to see MutexBusy"
+    );
+    Ok(())
+}
+
+#[test]
+fn advisory_mutex_reclaims_corrupted_non_utf8_lock_file() -> Result<(), Box<dyn std::error::Error>>
+{
+    let temp = tempfile::tempdir()?;
+    let locks_dir = temp.path().join("WorkflowCreator").join("locks");
+    fs::create_dir_all(&locks_dir)?;
+    let lock_file = locks_dir.join("corrupt-mutex.lock.json");
+    fs::write(&lock_file, [0xffu8, 0xfe, 0x00, 0x80])?;
+
+    let guard = AdvisoryMutex::acquire(temp.path(), "corrupt-mutex", "run-recovered", 60)?;
+    let raw = fs::read_to_string(&lock_file)?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+    assert_eq!(
+        parsed.get("run_id").and_then(|v| v.as_str()),
+        Some("run-recovered")
+    );
+    guard.release();
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cmd_batch_script_spawns_and_terminates_grandchild_within_2_seconds(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let port = allocate_ephemeral_port()?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let batch_file = temp.path().join("start-server.cmd");
+    let script = format!(
+        "@echo off\r\nnode -e \"const net=require('net');const s=net.createServer(()=>{{}});s.listen({port},'127.0.0.1');setTimeout(()=>{{}},30000);\"\r\n"
+    );
+    fs::write(&batch_file, script)?;
+    let batch_path = batch_file.to_string_lossy().into_owned();
+
+    let mut contained = ContainedChild::spawn(&batch_path, &[], temp.path(), true)?;
+
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    let mut connected = false;
+    while Instant::now() < wait_deadline {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
+            connected = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        connected,
+        "batch grandchild TCP server failed to start on {addr}"
+    );
+
+    contained.terminate();
+
+    let stop_deadline = Instant::now() + Duration::from_secs(2);
+    let mut still_open = true;
+    while Instant::now() < stop_deadline {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_err() {
+            still_open = false;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        !still_open,
+        "batch grandchild TCP server stayed open after terminate()"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_spawn_rejects_embedded_nul_in_exe_and_args() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let exe_err = ContainedChild::spawn("node\0evil", &[], temp.path(), true);
+    match exe_err {
+        Err(PreviewError::Io(err)) => {
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        Ok(_) => return Err("expected InvalidInput error for NUL in exe".into()),
+        Err(other) => return Err(format!("expected Io(InvalidInput), got {other:?}").into()),
+    }
+
+    let arg_err = ContainedChild::spawn("node", &["ok\0bad".to_string()], temp.path(), true);
+    match arg_err {
+        Err(PreviewError::Io(err)) => {
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        Ok(_) => return Err("expected InvalidInput error for NUL in args".into()),
+        Err(other) => return Err(format!("expected Io(InvalidInput), got {other:?}").into()),
+    }
+    Ok(())
+}
