@@ -22,7 +22,7 @@
 
 ## Why Workflow Creator?
 
-- **Compile once, run anywhere:** Exports clean, hermetic bundles (`AGENTS.md`, `SKILL.md`, `evals/`, `memory/`, and zero-dependency Node scripts) outside this repository.
+- **Compile once, run anywhere:** Exports clean, hermetic bundles (`rules/AGENTS.md`, `SKILL.md`, `evals/`, `memory/`, and zero-dependency Node scripts) outside this repository.
 - **Self-learning without bloating `SKILL.md`:** Lessons live in structured, compacted `memory/observations.jsonl` (with optional `engram` CLI mirroring) instead of turning `SKILL.md` into an 8,000-token changelog.
 - **Always-on floors + creative freedom:** Hard engineering rules (`floor_invariant`) are always returned in full, while reusable style recipes (`approved_preset`) and excluded motifs (`anti_anchor`) let every new creative task stay fresh.
 - **Security by default:** External research, references, and exported bundles pass through [NastaFour/prompt-shield](https://github.com/NastaFour/prompt-shield) (`safe_read.py`), static secret/path/bytecode scanners, and secret-scrubbed subprocess execution.
@@ -113,7 +113,7 @@ node install.mjs --dry-run
 node install.mjs --symlink   # or omit --symlink for hash-verified copy mode
 ```
 
-Supported installs preserve user-owned `memory/observations.jsonl` and `memory/state.json` across upgrades and uninstalls, block symlinked ancestor directories, and support dual-mode `verify-floors.mjs` execution (both plugin layout and flattened skill layout).
+Supported installs preserve user-owned `memory/observations.jsonl` and `memory/state.json` across upgrades and uninstalls, block symlinked subdirectories within the install root, and support dual-mode `verify-floors.mjs` execution (both plugin layout and flattened skill layout).
 
 ## Security by Default
 

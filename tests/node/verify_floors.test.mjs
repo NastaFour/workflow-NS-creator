@@ -6,6 +6,8 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import {
   evaluateCase,
+  hasUnsafeCmdBatchChars,
+  remapSkillModePath,
   resolveConfinedTarget,
   runFloorVerification,
   scrubSecretEnvVars,
@@ -333,5 +335,106 @@ test("v0.2.0: scrubSecretEnvVars strips credentials from command_exit_zero child
       else process.env[k] = v;
     }
     rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("JDR1-B01: cmd.exe metacharacters rejected, expanded secret scrubbing, BOM stripping, remapSkillModePath, spec.exe remap, and --workdir slug discovery", () => {
+  // 1. hasUnsafeCmdBatchChars rejects all dangerous cmd.exe metacharacters.
+  for (const bad of ["a&b", "a|b", "a<b", "a>b", "a^b", "a%VAR%b", "a!VAR!b", 'a"b', "a\nb", "a\rb", "a\0b"]) {
+    assert.equal(hasUnsafeCmdBatchChars(bad), true, `expected unsafe for ${JSON.stringify(bad)}`);
+  }
+  assert.equal(hasUnsafeCmdBatchChars("safe/path/arg_1=2.txt"), false);
+
+  // 2. Expanded secret env var scrubbing.
+  const scrubbed = scrubSecretEnvVars({
+    KEEP_ME: "yes",
+    MY_SECRET_KEY: "no",
+    SIGNING_PRIVATE_KEY: "no",
+    STORAGE_ACCESS_KEY: "no",
+    SERVICE_CREDENTIALS: "no",
+    APP_AUTHTOKEN: "no",
+    DATABASE_URL: "no",
+    REDIS_URL: "no",
+  });
+  assert.deepEqual(scrubbed, { KEEP_ME: "yes" });
+
+  const base = mkdtempSync(join(tmpdir(), "wc-floors-jdr1b01-"));
+  const workdir = join(base, "work");
+  const outside = join(base, "outside");
+  mkdirSync(join(workdir, "scripts"), { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  try {
+    // 3. BOM stripping in json_key_equals, regex_absent, and runFloorVerification.
+    writeFileSync(join(workdir, "SKILL.md"), "\uFEFF---\nname: target-slug\ndescription: demo\n---\n");
+    writeFileSync(join(workdir, "bom.json"), "\uFEFF" + JSON.stringify({ ok: true }));
+    writeFileSync(join(workdir, "bom.txt"), "\uFEFFclean content");
+    writeFileSync(join(workdir, "target-only.txt"), "present");
+    const evalsBom = join(workdir, "evals-bom.json");
+    writeFileSync(
+      evalsBom,
+      "\uFEFF" +
+        JSON.stringify({
+          schema_version: "1.0",
+          cases: [
+            { id: "bom-json", kind: "json_key_equals", target: "bom.json", pattern: "ok", expected: true },
+            { id: "bom-re", kind: "regex_absent", target: "bom.txt", pattern: "FORBIDDEN" },
+            { id: "remap-target", kind: "file_exists", target: "./skills\\target-slug/target-only.txt" },
+          ],
+        }),
+    );
+    const bomRun = runFloorVerification({ workdir, evalsPath: evalsBom });
+    assert.equal(bomRun.ok, true, JSON.stringify(bomRun.results));
+
+    // 4. remapSkillModePath rejects traversal segments before probing outside workdir.
+    writeFileSync(join(outside, "escape.txt"), "nope");
+    assert.equal(
+      remapSkillModePath(workdir, "target-slug", "skills/target-slug/../../outside/escape.txt"),
+      "skills/target-slug/../../outside/escape.txt",
+    );
+    assert.equal(
+      remapSkillModePath(workdir, "target-slug", "./skills\\target-slug/target-only.txt"),
+      "target-only.txt",
+    );
+
+    // 5. CLI --workdir discovers target directory slug instead of forcing defaults.slug.
+    const hostSkill = join(base, "default-slug");
+    const kernelDir = join(hostSkill, "scripts", "_kernel");
+    mkdirSync(kernelDir, { recursive: true });
+    copyFileSync(resolve("templates/verify-floors.mjs"), join(kernelDir, "verify-floors.mjs"));
+    writeFileSync(join(hostSkill, "plugin.json"), JSON.stringify({ name: "default-slug" }));
+    const cliRun = spawnSync(
+      process.execPath,
+      [join(kernelDir, "verify-floors.mjs"), "--workdir", workdir, "--evals", evalsBom, "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(cliRun.status, 0, `${cliRun.stdout}\n${cliRun.stderr}`);
+    assert.equal(JSON.parse(cliRun.stdout).ok, true);
+
+    // 6. Windows .cmd metacharacter rejection & spec.exe remapping.
+    if (process.platform === "win32") {
+      writeFileSync(join(workdir, "scripts", "ok.cmd"), "@echo off\r\nexit /b 0\r\n");
+      const badCmd = evaluateCase(
+        { id: "cmd-meta", kind: "command_exit_zero", cmd: ["scripts\\ok.cmd", "a&echo pwn"] },
+        workdir,
+      );
+      assert.equal(badCmd.pass, false);
+      assert.ok(badCmd.detail.includes("unsafe cmd.exe metacharacter"), badCmd.detail);
+
+      const badPercent = evaluateCase(
+        { id: "cmd-pct", kind: "command_exit_zero", cmd: ["scripts\\ok.cmd", "%PATH%"] },
+        workdir,
+      );
+      assert.equal(badPercent.pass, false);
+      assert.ok(badPercent.detail.includes("unsafe cmd.exe metacharacter"), badPercent.detail);
+
+      // spec.exe remapped in flattened skill-mode.
+      const remappedExeRes = evaluateCase(
+        { id: "exe-remap", kind: "command_exit_zero", cmd: ["skills/target-slug/scripts/ok.cmd", "safe_arg=1"] },
+        workdir,
+      );
+      assert.equal(remappedExeRes.pass, true, remappedExeRes.detail);
+    }
+  } finally {
+    rmSync(base, { recursive: true, force: true });
   }
 });

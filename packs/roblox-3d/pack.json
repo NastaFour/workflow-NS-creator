@@ -1,12 +1,10 @@
 {
   "pack_version": "1.0",
   "name": "roblox-3d",
-  "pack": "roblox-3d",
   "display_name": "Roblox 3D Models & Rigs",
-  "visual": true,
   "supports_webp_helper": false,
   "preview_profile": {
-    "launch_cmd": "echo roblox-studio-preview",
+    "launch_cmd": "echo roblox-studio-3d-ready",
     "ready_probe": {
       "kind": "log_glob",
       "url": null

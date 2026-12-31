@@ -10,7 +10,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -27,9 +27,25 @@ const SECRET_ENV_EXACT = new Set([
   "GITHUB_TOKEN",
   "GH_TOKEN",
   "GOOGLE_APPLICATION_CREDENTIALS",
+  "DATABASE_URL",
+  "REDIS_URL",
 ]);
 const SECRET_ENV_PREFIXES = ["AWS_", "AZURE_", "GCP_"];
-const SECRET_ENV_SUFFIXES = ["_API_KEY", "_SECRET", "_TOKEN", "_PASSWORD"];
+const SECRET_ENV_SUFFIXES = [
+  "_API_KEY",
+  "_SECRET",
+  "_SECRET_KEY",
+  "_PRIVATE_KEY",
+  "_ACCESS_KEY",
+  "_CREDENTIALS",
+  "_AUTHTOKEN",
+  "_TOKEN",
+  "_PASSWORD",
+];
+
+function stripBom(text) {
+  return String(text).replace(/^\uFEFF/, "");
+}
 
 function isValidSlug(slug) {
   return (
@@ -46,7 +62,7 @@ function readSkillSlugFromDir(skillDir) {
   const pluginJsonPath = join(skillDir, "plugin.json");
   if (existsSync(pluginJsonPath)) {
     try {
-      const parsed = JSON.parse(readFileSync(pluginJsonPath, "utf8"));
+      const parsed = JSON.parse(stripBom(readFileSync(pluginJsonPath, "utf8")));
       const candidate = typeof parsed.name === "string" ? parsed.name.trim() : "";
       if (isValidSlug(candidate)) return candidate;
     } catch {
@@ -56,7 +72,7 @@ function readSkillSlugFromDir(skillDir) {
   const skillMdPath = join(skillDir, "SKILL.md");
   if (existsSync(skillMdPath)) {
     try {
-      const raw = readFileSync(skillMdPath, "utf8");
+      const raw = stripBom(readFileSync(skillMdPath, "utf8"));
       const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
       if (fm) {
         const nameMatch = fm[1].match(/^name:\s*["']?([^"'\r\n]+?)["']?\s*$/m);
@@ -90,13 +106,30 @@ export function remapSkillModePath(workdir, slug, rawTarget) {
   if (!existsSync(join(resolvedWorkdir, "SKILL.md")) || existsSync(join(resolvedWorkdir, "skills", slug))) {
     return rawTarget;
   }
-  const fwdPrefix = `skills/${slug}/`;
-  const backPrefix = `skills\\${slug}\\`;
-  let stripped = null;
-  if (rawTarget.startsWith(fwdPrefix)) stripped = rawTarget.slice(fwdPrefix.length);
-  else if (rawTarget.startsWith(backPrefix)) stripped = rawTarget.slice(backPrefix.length);
+  const normalized = rawTarget.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+  const prefix = `skills/${slug}/`;
+  if (!normalized.startsWith(prefix)) return rawTarget;
+  const stripped = normalized.slice(prefix.length);
   if (!stripped) return rawTarget;
-  if (!existsSync(resolve(resolvedWorkdir, rawTarget)) && existsSync(resolve(resolvedWorkdir, stripped))) {
+  // Reject traversal or unsafe segments before probing the filesystem.
+  if (
+    normalized.split("/").includes("..") ||
+    stripped.split("/").includes("..") ||
+    stripped.startsWith("/") ||
+    stripped.includes(":") ||
+    stripped.includes("\0")
+  ) {
+    return rawTarget;
+  }
+  let confinedRaw;
+  let confinedStripped;
+  try {
+    confinedRaw = resolveConfinedTarget(resolvedWorkdir, normalized);
+    confinedStripped = resolveConfinedTarget(resolvedWorkdir, stripped);
+  } catch {
+    return rawTarget;
+  }
+  if (!existsSync(confinedRaw) && existsSync(confinedStripped)) {
     return stripped;
   }
   return rawTarget;
@@ -106,11 +139,37 @@ function hasPathSeparator(p) {
   return p.includes("/") || p.includes("\\");
 }
 
+function isRegularFile(p) {
+  try {
+    return statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function hasUnsafeCmdBatchChars(s) {
+  return /[\0\r\n"%!&|<>^]/.test(String(s));
+}
+
 function resolveWindowsBatchPath(exe, workdir, env) {
   if (process.platform !== "win32") return null;
   const lower = exe.toLowerCase();
+  const pathKey = Object.keys(env).find((k) => k.toUpperCase() === "PATH");
+  const pathEnv = pathKey ? String(env[pathKey] ?? "") : "";
+  const pathDirs = pathEnv
+    .split(";")
+    .map((dir) => dir.trim().replace(/^"(.*)"$/, "$1").trim())
+    .filter(Boolean);
+
   if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
-    return hasPathSeparator(exe) ? resolve(workdir, exe) : exe;
+    if (hasPathSeparator(exe)) {
+      return resolve(workdir, exe);
+    }
+    for (const dir of pathDirs) {
+      const candidate = join(dir, exe);
+      if (isRegularFile(candidate)) return candidate;
+    }
+    return exe;
   }
   if (lower.endsWith(".exe") || lower.endsWith(".com")) {
     return null;
@@ -119,7 +178,7 @@ function resolveWindowsBatchPath(exe, workdir, env) {
   const findFirstInDir = (dir) => {
     for (const ext of exts) {
       const candidate = join(dir, exe + ext);
-      if (existsSync(candidate)) {
+      if (isRegularFile(candidate)) {
         return { ext, path: candidate };
       }
     }
@@ -128,21 +187,14 @@ function resolveWindowsBatchPath(exe, workdir, env) {
   if (hasPathSeparator(exe)) {
     const base = resolve(workdir, exe);
     for (const ext of exts) {
-      if (existsSync(base + ext)) {
+      if (isRegularFile(base + ext)) {
         return ext === ".cmd" || ext === ".bat" ? base + ext : null;
       }
     }
     return null;
   }
-  const inWorkdir = findFirstInDir(resolve(workdir));
-  if (inWorkdir) {
-    return inWorkdir.ext === ".cmd" || inWorkdir.ext === ".bat" ? inWorkdir.path : null;
-  }
-  const pathEnv = env.PATH ?? env.Path ?? "";
-  for (const dir of pathEnv.split(";")) {
-    const trimmed = dir.trim();
-    if (!trimmed) continue;
-    const hit = findFirstInDir(trimmed);
+  for (const dir of pathDirs) {
+    const hit = findFirstInDir(dir);
     if (hit) {
       return hit.ext === ".cmd" || hit.ext === ".bat" ? hit.path : null;
     }
@@ -150,16 +202,12 @@ function resolveWindowsBatchPath(exe, workdir, env) {
   return null;
 }
 
-function escapeCmdArg(arg) {
+function quoteCmdBatchToken(arg) {
   const s = String(arg);
-  if (/[\r\n\0]/.test(s)) {
-    throw new Error("Command argument contains forbidden control character.");
+  if (hasUnsafeCmdBatchChars(s)) {
+    throw new Error("unsafe cmd.exe metacharacter in batch invocation");
   }
-  if (s.length > 0 && /^[A-Za-z0-9_./:=+-]+$/.test(s)) {
-    return s;
-  }
-  // Wrap in double quotes for cmd.exe /d /s /c; double internal quotes safely for batch args.
-  return `"${s.replace(/"/g, '""')}"`;
+  return `"${s.replace(/\\+$/, (m) => m + m)}"`;
 }
 
 function buildSpawnInvocation(exe, args, workdir, env) {
@@ -168,10 +216,10 @@ function buildSpawnInvocation(exe, args, workdir, env) {
     return { exe, args, windowsVerbatimArguments: false };
   }
   const comspec = env.ComSpec || env.COMSPEC || process.env.ComSpec || "cmd.exe";
-  const line = [escapeCmdArg(batchTarget), ...args.map(escapeCmdArg)].join(" ");
+  const line = [quoteCmdBatchToken(batchTarget), ...args.map(quoteCmdBatchToken)].join(" ");
   return {
     exe: comspec,
-    args: ["/d", "/s", "/c", `"${line}"`],
+    args: ["/d", "/v:off", "/s", "/c", `"${line}"`],
     windowsVerbatimArguments: true,
   };
 }
@@ -292,7 +340,7 @@ export function evaluateCase(evalCase, workdir, options = {}) {
       }
       let parsed;
       try {
-        parsed = JSON.parse(readFileSync(targetPath, "utf8"));
+        parsed = JSON.parse(stripBom(readFileSync(targetPath, "utf8")));
       } catch (err) {
         return {
           id,
@@ -314,7 +362,7 @@ export function evaluateCase(evalCase, workdir, options = {}) {
     if (!existsSync(targetPath)) {
       return { id, kind, pass: false, detail: `missing: ${evalCase.target}` };
     }
-    const text = readFileSync(targetPath, "utf8");
+    const text = stripBom(readFileSync(targetPath, "utf8"));
     let re;
     try {
       re = new RegExp(String(evalCase.pattern ?? ""), "m");
@@ -335,6 +383,14 @@ export function evaluateCase(evalCase, workdir, options = {}) {
     if (!spec) {
       return { id, kind, pass: false, detail: "invalid or empty cmd" };
     }
+    const remappedExe = remapSkillModePath(workdir, slug, spec.exe);
+    if (remappedExe !== spec.exe) {
+      try {
+        resolveConfinedTarget(workdir, remappedExe);
+      } catch (err) {
+        return { id, kind, pass: false, detail: err instanceof Error ? err.message : String(err) };
+      }
+    }
     const remappedArgs = [];
     for (const arg of spec.args) {
       if (typeof arg === "string" && !arg.startsWith("-")) {
@@ -354,7 +410,7 @@ export function evaluateCase(evalCase, workdir, options = {}) {
     const cleanEnv = scrubSecretEnvVars(process.env);
     let invocation;
     try {
-      invocation = buildSpawnInvocation(spec.exe, remappedArgs, workdir, cleanEnv);
+      invocation = buildSpawnInvocation(remappedExe, remappedArgs, workdir, cleanEnv);
     } catch (err) {
       return { id, kind, pass: false, detail: err instanceof Error ? err.message : String(err) };
     }
@@ -384,11 +440,11 @@ export function runFloorVerification({ workdir, evalsPath, configPath, slug }) {
   if (!existsSync(evalsPath)) {
     throw new Error(`evals file not found: ${evalsPath}`);
   }
-  const spec = JSON.parse(readFileSync(evalsPath, "utf8"));
+  const spec = JSON.parse(stripBom(readFileSync(evalsPath, "utf8")));
   const cases = Array.isArray(spec.cases) ? [...spec.cases] : [];
 
   if (configPath && existsSync(configPath)) {
-    const cfg = JSON.parse(readFileSync(configPath, "utf8"));
+    const cfg = JSON.parse(stripBom(readFileSync(configPath, "utf8")));
     if (cfg.verify_cmd) {
       cases.push({
         id: "config_verify_cmd",
@@ -441,7 +497,7 @@ if (isMain) {
       workdir: opts.workdir ?? defaults.bundleRoot,
       evalsPath: opts.evals ?? defaults.evalsPath,
       configPath: opts.config ?? defaults.configPath,
-      slug: defaults.slug,
+      slug: opts.workdir ? undefined : defaults.slug,
     });
     if (opts.json) {
       process.stdout.write(JSON.stringify(summary, null, 2) + "\n");

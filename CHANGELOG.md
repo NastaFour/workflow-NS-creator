@@ -28,7 +28,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Fixed
 - `export_bundle --force` now preserves existing `memory/observations.jsonl` and `memory/state.json` instead of wiping learned memory.
 - `--update-scripts` now verifies the target is an existing bundle, runs static security scanning, embeds `roblox-3d` and `web-localhost/optimize-webp.mjs` scripts, and regenerates `workflow.manifest.json`.
-- Mutable `memory/observations.jsonl` and `memory/state.json` are excluded from both `workflow.manifest.json` hashing and `install.mjs` overwrite/receipt locks (while keeping `memory/README.md` receipt-tracked).
+- Mutable `memory/observations.jsonl` and `memory/state.json` are excluded from both `workflow.manifest.json` hashing and `install.mjs` overwrite/receipt locks (while keeping static files under `memory/` receipt-tracked).
 - `templates/verify-floors.mjs` now remaps flattened skill-mode `skills/<slug>/` paths, scrubs secret env vars in `command_exit_zero`, supports Windows `.cmd`/`.bat` shims safely, and wraps `JSON.parse` and `new RegExp` in `try/catch`.
 - `export.rs` now uses `host_port::run_prompt_shield_with_paths` (flags before `--`, 60s timeout, JSON `CLEAN` verification), stamps `env!("CARGO_PKG_VERSION")` instead of hardcoded `"0.1.0"`, and documents `memory.mjs save`, `teach`, and `consolidate` in exported `SKILL.md`.
 - `src/eval.rs` enforces `case.timeout_secs` and aligns dot-path rejection with Node; `src/host_port.rs` adds timeouts and Windows `.cmd` support to `probe_command`, enforces terminal `compile_step` guards, and wires `consecutive_stagnant_rounds`.

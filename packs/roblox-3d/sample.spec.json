@@ -5,7 +5,7 @@
   "visual": true,
   "pack": "roblox-3d",
   "preview_profile": {
-    "launch_cmd": "echo roblox-studio-preview",
+    "launch_cmd": "echo roblox-studio-3d-ready",
     "ready_probe": {
       "kind": "log_glob",
       "url": null

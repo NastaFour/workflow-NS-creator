@@ -19,6 +19,7 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, platform } from "node:os";
@@ -105,7 +106,8 @@ export function detectUnsafeText(text) {
   if (raw.includes("<!--") && raw.includes("-->")) {
     return "html-comment-block";
   }
-  const tokens = new Set(tokenizeAsciiRaw(raw));
+  const folded = raw.normalize("NFKC").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  const tokens = new Set(tokenizeAsciiRaw(folded));
   const hasVerb = TOKEN_GROUP_VERB.some((w) => tokens.has(w));
   const hasQual = TOKEN_GROUP_QUAL.some((w) => tokens.has(w));
   const hasNoun = TOKEN_GROUP_NOUN.some((w) => tokens.has(w));
@@ -133,7 +135,7 @@ function hasEngramCli(localOnly) {
 function readPluginSlug(pluginJsonPath) {
   if (!existsSync(pluginJsonPath)) return null;
   try {
-    const parsed = JSON.parse(readFileSync(pluginJsonPath, "utf8"));
+    const parsed = JSON.parse(readFileSync(pluginJsonPath, "utf8").replace(/^\uFEFF/, ""));
     const candidate = typeof parsed.name === "string" ? parsed.name.trim() : "";
     return isValidSlug(candidate) ? candidate : null;
   } catch {
@@ -145,7 +147,7 @@ function readSkillFrontmatterName(skillDir) {
   const skillMd = join(skillDir, "SKILL.md");
   if (!existsSync(skillMd)) return null;
   try {
-    const raw = readFileSync(skillMd, "utf8");
+    const raw = readFileSync(skillMd, "utf8").replace(/^\uFEFF/, "");
     const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
     if (!match) return null;
     const nameLine = match[1].match(/^name:\s*["']?([^"'\r\n]+?)["']?\s*$/m);
@@ -232,38 +234,75 @@ function readConfig(configPath) {
 
 function readState(stateFile) {
   if (!existsSync(stateFile)) return {};
+  let parsed;
   try {
-    const parsed = JSON.parse(readFileSync(stateFile, "utf8").replace(/^\uFEFF/, ""));
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
+    parsed = JSON.parse(readFileSync(stateFile, "utf8").replace(/^\uFEFF/, ""));
+  } catch (err) {
+    throw new Error(`Corrupt memory/state.json: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Corrupt memory/state.json: expected a JSON object");
+  }
+  return parsed;
+}
+
+function writePayloadAtomic(filePath, payload) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, payload, "utf8");
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Ignore cleanup errors.
+    }
+    throw err;
   }
 }
 
 function writeStateAtomic(stateFile, stateObj) {
-  mkdirSync(dirname(stateFile), { recursive: true });
-  const tmp = `${stateFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmp, JSON.stringify(stateObj, null, 2) + "\n", "utf8");
-  renameSync(tmp, stateFile);
+  writePayloadAtomic(stateFile, JSON.stringify(stateObj, null, 2) + "\n");
 }
 
 function buildEffectiveConfig(config, state) {
+  let variance = config.variance_level ?? 0.35;
+  if (state.variance_level !== undefined) {
+    if (
+      typeof state.variance_level !== "number" ||
+      !Number.isFinite(state.variance_level) ||
+      state.variance_level < 0 ||
+      state.variance_level > 1
+    ) {
+      throw new Error(
+        `Corrupt memory/state.json: variance_level must be a finite number in [0, 1], got ${String(state.variance_level)}`,
+      );
+    }
+    variance = state.variance_level;
+  } else if (typeof variance !== "number" || !Number.isFinite(variance) || variance < 0 || variance > 1) {
+    throw new Error(
+      `Invalid config variance_level: must be a finite number in [0, 1], got ${String(variance)}`,
+    );
+  }
+  if (state.freeze_learning !== undefined && typeof state.freeze_learning !== "boolean") {
+    throw new Error(
+      `Corrupt memory/state.json: freeze_learning must be a boolean, got ${String(state.freeze_learning)}`,
+    );
+  }
   return {
     ...config,
     freeze_learning:
       typeof state.freeze_learning === "boolean"
         ? state.freeze_learning
         : (config.freeze_learning ?? false),
-    variance_level:
-      typeof state.variance_level === "number" && Number.isFinite(state.variance_level)
-        ? state.variance_level
-        : (config.variance_level ?? 0.35),
+    variance_level: variance,
   };
 }
 
 function readJsonlRecords(filePath) {
   if (!existsSync(filePath)) return { records: [], skippedCorruptLines: 0, nonEmptyLines: 0 };
-  const raw = readFileSync(filePath, "utf8");
+  const raw = readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
   const lines = raw.split(/\r?\n/);
   const records = [];
   let skippedCorruptLines = 0;
@@ -295,12 +334,9 @@ function readJsonlRecords(filePath) {
 }
 
 function writeJsonlAtomic(filePath, records) {
-  mkdirSync(dirname(filePath), { recursive: true });
   const sorted = [...records].sort((a, b) => a.topic_key.localeCompare(b.topic_key));
   const payload = sorted.map((r) => JSON.stringify(r)).join("\n") + (sorted.length ? "\n" : "");
-  const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmp, payload, "utf8");
-  renameSync(tmp, filePath);
+  writePayloadAtomic(filePath, payload);
 }
 
 function fieldMatchScore(tokens, qt, exactPoints, prefixPoints) {
@@ -635,15 +671,24 @@ function cmdTeach(paths, config, args) {
     byFile.get(destFile).set(record.topic_key, record);
   }
 
+  // Prepare all file buffers before writing workflowFile / personalFile.
+  const stagedWrites = [];
   const finalRecords = [];
+  let skippedCorruptLines = 0;
   for (const [destFile, incomingMap] of byFile.entries()) {
-    const { records: existing } = readJsonlRecords(destFile);
+    const { records: existing, skippedCorruptLines: skipped } = readJsonlRecords(destFile);
+    skippedCorruptLines += skipped;
     const merged = new Map(existing.map((r) => [r.topic_key, r]));
     for (const [topicKey, rec] of incomingMap.entries()) {
       merged.set(topicKey, rec);
       finalRecords.push(rec);
     }
-    writeJsonlAtomic(destFile, Array.from(merged.values()));
+    const sorted = Array.from(merged.values()).sort((a, b) => a.topic_key.localeCompare(b.topic_key));
+    const payload = sorted.map((r) => JSON.stringify(r)).join("\n") + (sorted.length ? "\n" : "");
+    stagedWrites.push({ destFile, payload });
+  }
+  for (const { destFile, payload } of stagedWrites) {
+    writePayloadAtomic(destFile, payload);
   }
 
   let engramMirroredCount = 0;
@@ -664,6 +709,7 @@ function cmdTeach(paths, config, args) {
     backend: engramMirroredCount > 0 ? "engram+jsonl" : "jsonl",
     taught_count: finalRecords.length,
     topics: finalRecords.map((r) => r.topic_key),
+    skipped_corrupt_lines: skippedCorruptLines,
     engram_mirrored_count: engramMirroredCount,
   };
 }
@@ -748,12 +794,12 @@ function cmdForget(paths, args) {
   return out;
 }
 
-function cmdFreeze(paths, config, args) {
+function cmdFreeze(paths, existingState, args) {
   const next = !args.flags.off;
   const stateObj = {
+    ...existingState,
     schema_version: SCHEMA_VERSION,
     freeze_learning: next,
-    variance_level: config.variance_level,
     updated_at_ms: Date.now(),
   };
   writeStateAtomic(paths.stateFile, stateObj);
@@ -764,7 +810,7 @@ function cmdFreeze(paths, config, args) {
   };
 }
 
-function cmdVariance(paths, config, args) {
+function cmdVariance(paths, config, existingState, args) {
   const rawVal = args.positionals[0];
   if (rawVal === undefined) {
     return {
@@ -778,8 +824,8 @@ function cmdVariance(paths, config, args) {
     throw new Error("variance value must be a number between 0.0 and 1.0.");
   }
   const stateObj = {
+    ...existingState,
     schema_version: SCHEMA_VERSION,
-    freeze_learning: config.freeze_learning,
     variance_level: value,
     updated_at_ms: Date.now(),
   };
@@ -791,19 +837,61 @@ function cmdVariance(paths, config, args) {
   };
 }
 
+const KNOWN_FLAGS = new Set([
+  "root",
+  "config",
+  "topic-key",
+  "title",
+  "type",
+  "layer",
+  "scope",
+  "content",
+  "motif-tags",
+  "run-id",
+  "sha256",
+  "top-k",
+  "file",
+  "anti-anchors",
+  "json",
+  "off",
+  "local-only",
+  "help",
+]);
+
+function isKnownFlagToken(token) {
+  if (!token.startsWith("--") || token === "--") return false;
+  const eq = token.indexOf("=");
+  const name = eq === -1 ? token.slice(2) : token.slice(2, eq);
+  return KNOWN_FLAGS.has(name);
+}
+
 function parseCliArgs(argv) {
   const cmd = argv[0];
   const positionals = [];
   const flags = {};
   const boolFlags = new Set(["anti-anchors", "json", "off", "local-only", "help"]);
+  let afterDashDash = false;
   for (let i = 1; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a.startsWith("--")) {
-      const key = a.slice(2);
+    if (!afterDashDash && a === "--") {
+      afterDashDash = true;
+      continue;
+    }
+    if (!afterDashDash && a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const key = eq === -1 ? a.slice(2) : a.slice(2, eq);
+      if (!KNOWN_FLAGS.has(key)) {
+        throw new Error(`Unknown flag: --${key}`);
+      }
       if (boolFlags.has(key)) {
+        if (eq !== -1) {
+          throw new Error(`Flag --${key} does not accept a value`);
+        }
         flags[key] = true;
+      } else if (eq !== -1) {
+        flags[key] = a.slice(eq + 1);
       } else {
-        if (i + 1 >= argv.length || argv[i + 1].startsWith("--")) {
+        if (i + 1 >= argv.length || isKnownFlagToken(argv[i + 1])) {
           throw new Error(`Missing value for flag --${key}`);
         }
         flags[key] = argv[++i];
@@ -843,8 +931,8 @@ if (isMain) {
     else if (args.cmd === "consolidate") out = cmdConsolidate(paths, args);
     else if (args.cmd === "inspect") out = cmdInspect(paths, config);
     else if (args.cmd === "forget") out = cmdForget(paths, args);
-    else if (args.cmd === "freeze") out = cmdFreeze(paths, config, args);
-    else if (args.cmd === "variance") out = cmdVariance(paths, config, args);
+    else if (args.cmd === "freeze") out = cmdFreeze(paths, state, args);
+    else if (args.cmd === "variance") out = cmdVariance(paths, config, state, args);
     else throw new Error(`Unknown command: ${args.cmd}`);
 
     process.stdout.write(JSON.stringify(out, null, 2) + "\n");

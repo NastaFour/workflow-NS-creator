@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
@@ -490,6 +491,53 @@ test("v0.2.0: plugin-mode and skill-mode preserve mutable memory across legacy r
     assert.equal(existsSync(skillReadme), false);
     assert.equal(existsSync(skillObs), true);
     assert.equal(existsSync(skillState), true);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("JDR1-B04: legacy direct uninstall preserves mutable memory without prior upgrade and discoverBundle sorts deterministically", () => {
+  const base = mkdtempSync(join(tmpdir(), "wc-inst-legacy-uninst-"));
+  const targetDir = join(base, "target");
+  const bundleRoot = join(base, "bundle");
+  mkdirSync(join(bundleRoot, "skills", "beta-flow"), { recursive: true });
+  mkdirSync(join(bundleRoot, "skills", "alpha-flow"), { recursive: true });
+  mkdirSync(targetDir, { recursive: true });
+  try {
+    // discoverBundle picks alpha-flow deterministically via code-unit sort when no plugin.json exists.
+    assert.equal(discoverBundle(bundleRoot).slug, "alpha-flow");
+
+    // Simulate a legacy v0.1.0 receipt tracking memory/observations.jsonl, memory/state.json, and memory/README.md.
+    const dest = join(targetDir, "legacy-flow");
+    mkdirSync(join(dest, "memory"), { recursive: true });
+    const obsPath = join(dest, "memory", "observations.jsonl");
+    const statePath = join(dest, "memory", "state.json");
+    const readmePath = join(dest, "memory", "README.md");
+    writeFileSync(obsPath, '{"topic_key":"workflow/legacy-flow/rule"}\n');
+    writeFileSync(statePath, JSON.stringify({ schema_version: "1.0", freeze_learning: true }));
+    writeFileSync(readmePath, "# Legacy readme\n");
+
+    const receiptPath = join(targetDir, ".install-receipt.legacy-flow.json");
+    const sha = (p) => createHash("sha256").update(readFileSync(p)).digest("hex");
+    writeFileSync(
+      receiptPath,
+      JSON.stringify({
+        schema_version: "1.0",
+        slug: "legacy-flow",
+        entries: [
+          { path: obsPath, kind: "file", sha256: sha(obsPath) },
+          { path: statePath, kind: "file", sha256: sha(statePath) },
+          { path: readmePath, kind: "file", sha256: sha(readmePath) },
+        ],
+      }),
+    );
+
+    const out = uninstallBundle({ target: targetDir, slug: "legacy-flow" });
+    assert.equal(existsSync(readmePath), false);
+    assert.equal(existsSync(obsPath), true);
+    assert.equal(existsSync(statePath), true);
+    assert.ok(out.retained.some((r) => r.path === obsPath && r.reason === "mutable-memory"));
+    assert.ok(out.retained.some((r) => r.path === statePath && r.reason === "mutable-memory"));
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

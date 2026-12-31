@@ -21,8 +21,14 @@ import { fileURLToPath } from "node:url";
 
 const STUD_METERS = 0.28;
 const STUD_TOLERANCE = 0.005;
+const FLOAT_EPSILON = 1e-9;
 const SKIP_DIRS = new Set([".git", "node_modules", "target"]);
 const SUPPORTED_EXT_RE = /\.(luau|lua|rbxmx|json)$/i;
+const ROOT_POSE_NAMES = new Set(["HumanoidRootPart", "RootPart", "Root"]);
+
+function stripBom(text) {
+  return String(text).replace(/^\uFEFF/, "");
+}
 
 function lineOfIndex(text, index) {
   let line = 1;
@@ -32,95 +38,184 @@ function lineOfIndex(text, index) {
   return line;
 }
 
+function matchLongBracketOpen(content, start) {
+  if (content[start] !== "[") return -1;
+  let eqCount = 0;
+  let i = start + 1;
+  while (i < content.length && content[i] === "=") {
+    eqCount += 1;
+    i += 1;
+  }
+  return i < content.length && content[i] === "[" ? eqCount : -1;
+}
+
+function findLongBracketClose(content, startAfterOpen, eqCount) {
+  const closeToken = `]${"=".repeat(eqCount)}]`;
+  const idx = content.indexOf(closeToken, startAfterOpen);
+  return idx === -1 ? content.length : idx + closeToken.length;
+}
+
+function blankPreservingNewlines(slice) {
+  let masked = "";
+  for (let i = 0; i < slice.length; i += 1) {
+    masked += slice[i] === "\n" ? "\n" : " ";
+  }
+  return masked;
+}
+
 /**
- * Replaces Luau single-line and block comments with spaces while preserving
- * newlines so line numbers remain exact and string literals stay intact.
+ * Produces comment-stripped source (`code`, keeping strings intact for
+ * Instance.new("Model")) and comment+string-body-stripped source
+ * (`codeNoStrings`) while preserving line numbers.
+ * Handles single-line comments, leveled `--[=[...]=]` comments, quoted
+ * strings, and leveled `[=[...]=]` / `[[...]]` long strings.
  */
-function stripLuauComments(content) {
-  let out = "";
+function stripLuau(content) {
+  let code = "";
+  let codeNoStrings = "";
   let i = 0;
   const len = content.length;
   while (i < len) {
     const ch = content[i];
     const next = content[i + 1];
 
+    // Comments (-- or --[=[ ... ]=])
+    if (ch === "-" && next === "-") {
+      const eqCount = matchLongBracketOpen(content, i + 2);
+      let stop;
+      if (eqCount >= 0) {
+        stop = findLongBracketClose(content, i + 4 + eqCount, eqCount);
+      } else {
+        const end = content.indexOf("\n", i + 2);
+        stop = end === -1 ? len : end;
+      }
+      const masked = blankPreservingNewlines(content.slice(i, stop));
+      code += masked;
+      codeNoStrings += masked;
+      i = stop;
+      continue;
+    }
+
+    // Long strings ([[ ... ]] or [=[ ... ]=])
+    if (ch === "[") {
+      const eqCount = matchLongBracketOpen(content, i);
+      if (eqCount >= 0) {
+        const openEnd = i + 2 + eqCount;
+        const closeEnd = findLongBracketClose(content, openEnd, eqCount);
+        const closeLen = closeEnd === len && !content.endsWith(`]${"=".repeat(eqCount)}]`) ? 0 : 2 + eqCount;
+        const bodyEnd = closeEnd - closeLen;
+        code += content.slice(i, closeEnd);
+        codeNoStrings +=
+          content.slice(i, openEnd) +
+          blankPreservingNewlines(content.slice(openEnd, bodyEnd)) +
+          content.slice(bodyEnd, closeEnd);
+        i = closeEnd;
+        continue;
+      }
+    }
+
     // Quoted strings ("..." or '...')
     if (ch === '"' || ch === "'") {
       const quote = ch;
-      out += ch;
+      code += ch;
+      codeNoStrings += ch;
       i += 1;
       while (i < len) {
         const sc = content[i];
-        out += sc;
+        code += sc;
         i += 1;
         if (sc === "\\" && i < len) {
-          out += content[i];
+          const esc = content[i];
+          code += esc;
+          codeNoStrings += esc === "\n" ? " \n" : "  ";
           i += 1;
           continue;
         }
-        if (sc === quote) break;
+        if (sc === quote) {
+          codeNoStrings += sc;
+          break;
+        }
+        codeNoStrings += sc === "\n" ? "\n" : " ";
       }
       continue;
     }
 
-    // Comments (-- or --[[ ... ]])
-    if (ch === "-" && next === "-") {
-      if (content.startsWith("--[[", i)) {
-        const end = content.indexOf("]]", i + 4);
-        const stop = end === -1 ? len : end + 2;
-        for (let k = i; k < stop; k += 1) {
-          out += content[k] === "\n" ? "\n" : " ";
-        }
-        i = stop;
-      } else {
-        const end = content.indexOf("\n", i + 2);
-        const stop = end === -1 ? len : end;
-        for (let k = i; k < stop; k += 1) {
-          out += " ";
-        }
-        i = stop;
-      }
-      continue;
-    }
-
-    out += ch;
+    code += ch;
+    codeNoStrings += ch;
     i += 1;
   }
-  return out;
+  return { code, codeNoStrings };
+}
+
+function findLoopBodyEnd(code, bodyStart) {
+  const tokenRe = /\b(?:repeat|until|function|do|elseif|then|end)\b/g;
+  tokenRe.lastIndex = bodyStart;
+  const stack = ["end"];
+  let inElseIf = false;
+  let m;
+  while ((m = tokenRe.exec(code)) !== null) {
+    const word = m[0];
+    if (word === "repeat") {
+      stack.push("repeat");
+    } else if (word === "until") {
+      if (stack.length > 0 && stack[stack.length - 1] === "repeat") {
+        stack.pop();
+      }
+    } else if (word === "function" || word === "do") {
+      stack.push("end");
+    } else if (word === "elseif") {
+      inElseIf = true;
+    } else if (word === "then") {
+      if (inElseIf) {
+        inElseIf = false;
+      } else {
+        stack.push("end");
+      }
+    } else if (word === "end") {
+      if (stack.length > 0 && stack[stack.length - 1] === "end") {
+        stack.pop();
+        if (stack.length === 0) return m.index;
+      }
+    }
+  }
+  return code.length;
 }
 
 export function checkLuauFile(rel, content) {
   const findings = [];
-  const code = stripLuauComments(content);
-  const lines = code.split(/\r?\n/);
+  const { code, codeNoStrings } = stripLuau(content);
 
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (/(?<![.\w:])(?:wait|spawn|delay)\s*\(/.test(line)) {
+  const depRe = /(?<![.\w:])(?:wait|spawn|delay)\s*\(/g;
+  let dm;
+  while ((dm = depRe.exec(codeNoStrings)) !== null) {
+    const prefix = codeNoStrings.slice(Math.max(0, dm.index - 20), dm.index);
+    if (/\bfunction\s+$/.test(prefix)) continue;
+    findings.push({
+      rule_id: "RBX3D-DEPRECATED-GLOBAL",
+      file: rel,
+      line: lineOfIndex(codeNoStrings, dm.index),
+      message: "Use task.wait / task.spawn / task.delay instead of deprecated global scheduler.",
+    });
+  }
+
+  const loopRe = /\bwhile\s+true\s+do\b/g;
+  let loopMatch;
+  while ((loopMatch = loopRe.exec(codeNoStrings)) !== null) {
+    const bodyStart = loopMatch.index + loopMatch[0].length;
+    const bodyEnd = findLoopBodyEnd(codeNoStrings, bodyStart);
+    const body = codeNoStrings.slice(bodyStart, bodyEnd);
+    if (!/\btask\.wait\s*\(|\bbreak\b|Heartbeat\s*:\s*Wait|RenderStepped\s*:\s*Wait/.test(body)) {
       findings.push({
-        rule_id: "RBX3D-DEPRECATED-GLOBAL",
+        rule_id: "RBX3D-UNYIELDED-LOOP",
         file: rel,
-        line: i + 1,
-        message: "Use task.wait / task.spawn / task.delay instead of deprecated global scheduler.",
+        line: lineOfIndex(codeNoStrings, loopMatch.index),
+        message: "Contains `while true do` without `task.wait()` or `break`.",
       });
     }
   }
 
-  const loopMatch = /\bwhile\s+true\s+do\b/.exec(code);
-  if (
-    loopMatch &&
-    !/\btask\.wait\s*\(|\bbreak\b|Heartbeat\s*:\s*Wait|RenderStepped\s*:\s*Wait/.test(code)
-  ) {
-    findings.push({
-      rule_id: "RBX3D-UNYIELDED-LOOP",
-      file: rel,
-      line: lineOfIndex(code, loopMatch.index),
-      message: "Contains `while true do` without `task.wait()` or `break`.",
-    });
-  }
-
   const modelMatch = /Instance\.new\s*\(\s*["']Model["']\s*\)/.exec(code);
-  if (modelMatch && !/\.PrimaryPart\s*=/.test(code)) {
+  if (modelMatch && !/\.PrimaryPart\s*=/.test(codeNoStrings)) {
     findings.push({
       rule_id: "RBX3D-MISSING-PRIMARYPART",
       file: rel,
@@ -129,14 +224,14 @@ export function checkLuauFile(rel, content) {
     });
   }
 
-  const hasGlass = /\bMaterial\.Glass\b/.test(code);
-  const hasNeon = /\bMaterial\.Neon\b/.test(code);
-  if (hasGlass && hasNeon && !/\bSmoothPlastic\b/.test(content)) {
-    const neonMatch = /\bMaterial\.Neon\b/.exec(code);
+  const hasGlass = /\bMaterial\.Glass\b/.test(codeNoStrings);
+  const hasNeon = /\bMaterial\.Neon\b/.test(codeNoStrings);
+  if (hasGlass && hasNeon && !/\bSmoothPlastic\b/.test(codeNoStrings)) {
+    const neonMatch = /\bMaterial\.Neon\b/.exec(codeNoStrings);
     findings.push({
       rule_id: "RBX3D-GLASS-NEON-OCCLUSION",
       file: rel,
-      line: neonMatch ? lineOfIndex(code, neonMatch.index) : 1,
+      line: neonMatch ? lineOfIndex(codeNoStrings, neonMatch.index) : 1,
       message:
         "Sets both Material.Glass and Material.Neon without a SmoothPlastic override or note.",
     });
@@ -154,24 +249,58 @@ function decodeXmlEntities(value) {
     .replace(/&amp;/g, "&");
 }
 
+function extractXmlText(raw) {
+  const trimmed = raw.trim();
+  const cdata = /^<!\[CDATA\[([\s\S]*?)\]\]>$/.exec(trimmed);
+  if (cdata) return cdata[1].trim();
+  return decodeXmlEntities(trimmed);
+}
+
 function extractStringProp(propsXml, propName) {
-  const re = new RegExp(`<string\\s+name=["']${propName}["']\\s*>([^<]*)</string>`, "i");
+  const re = new RegExp(
+    `<string\\s+name=["']${propName}["']\\s*>((?:<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|[^<])*)<\\/string>`,
+    "i",
+  );
   const match = re.exec(propsXml);
-  return match ? decodeXmlEntities(match[1].trim()) : null;
+  return match ? extractXmlText(match[1]) : null;
 }
 
 function extractRefOrStringProp(propsXml, propName) {
   const re = new RegExp(
-    `<(?:Ref|string)\\s+name=["']${propName}["']\\s*>([^<]*)</(?:Ref|string)>`,
+    `<(?:Ref|string)\\s+name=["']${propName}["']\\s*>((?:<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|[^<])*)<\\/(?:Ref|string)>`,
     "i",
   );
   const match = re.exec(propsXml);
-  return match ? decodeXmlEntities(match[1].trim()) : null;
+  return match ? extractXmlText(match[1]) : null;
+}
+
+function findRootPoseIndices(content) {
+  const stack = [];
+  const rootPoseIndices = new Set();
+  const tagRe = /<!--[\s\S]*?-->|<\/Item>|<Item\b([^>]*?)(\/?)>/gi;
+  let tm;
+  while ((tm = tagRe.exec(content)) !== null) {
+    if (tm[0].startsWith("<!--")) continue;
+    if (tm[0] === "</Item>") {
+      stack.pop();
+    } else {
+      const attrs = tm[1] ?? "";
+      const selfClosing = tm[2] === "/";
+      const cls = (/\bclass=["']([^"']+)["']/i.exec(attrs) ?? [])[1] ?? "";
+      const parentCls = stack.length > 0 ? stack[stack.length - 1] : null;
+      if (cls === "Pose" && parentCls === "Keyframe") {
+        rootPoseIndices.add(tm.index);
+      }
+      if (!selfClosing) stack.push(cls);
+    }
+  }
+  return rootPoseIndices;
 }
 
 export function checkRbxmxFile(rel, content) {
   const findings = [];
-  const itemRe = /<Item\b([^>]*)>\s*<Properties>([\s\S]*?)<\/Properties>/gi;
+  const rootPoseIndices = findRootPoseIndices(content);
+  const itemRe = /<Item\b([^>]*)>\s*(?:<!--[\s\S]*?-->\s*)*<Properties>([\s\S]*?)<\/Properties>/gi;
 
   const referentToName = new Map();
   const motorItems = [];
@@ -199,33 +328,45 @@ export function checkRbxmxFile(rel, content) {
     } else if (className === "Pose" && itemName) {
       poseItems.push({
         name: itemName,
+        index: match.index,
         line: lineOfIndex(content, match.index),
       });
     }
   }
 
-  const pivotBones = new Set();
+  const motorPart1Targets = new Set();
   for (const motor of motorItems) {
-    if (motor.name && motor.name.startsWith("Pivot_")) {
-      const bone = motor.name.slice("Pivot_".length);
-      if (bone) pivotBones.add(bone);
-    }
-    if (motor.part1Raw) {
-      const resolved = referentToName.get(motor.part1Raw) ?? motor.part1Raw;
-      if (resolved.startsWith("Pivot_")) {
-        const bone = resolved.slice("Pivot_".length);
-        if (bone) pivotBones.add(bone);
+    let resolvedPart1 = null;
+    if (motor.part1Raw && motor.part1Raw.toLowerCase() !== "null") {
+      if (referentToName.has(motor.part1Raw)) {
+        resolvedPart1 = referentToName.get(motor.part1Raw);
+      } else if (!/^RBX[0-9A-Fa-f-]+$/i.test(motor.part1Raw)) {
+        resolvedPart1 = motor.part1Raw;
+      } else if (motor.name) {
+        resolvedPart1 = motor.name;
       }
+    } else if (motor.name) {
+      resolvedPart1 = motor.name;
+    }
+    if (resolvedPart1) {
+      motorPart1Targets.add(resolvedPart1);
     }
   }
 
+  if (motorPart1Targets.size === 0) {
+    return findings;
+  }
+
   for (const pose of poseItems) {
-    if (!pose.name.startsWith("Pivot_") && pivotBones.has(pose.name)) {
+    if (rootPoseIndices.has(pose.index) || ROOT_POSE_NAMES.has(pose.name)) {
+      continue;
+    }
+    if (!motorPart1Targets.has(pose.name)) {
       findings.push({
         rule_id: "RBX3D-POSE-MOTOR-MISMATCH",
         file: rel,
         line: pose.line,
-        message: `Pose "${pose.name}" mismatches Motor6D target "Pivot_${pose.name}" (Pose.Name must equal Motor6D.Part1.Name).`,
+        message: `Pose "${pose.name}" does not match any Motor6D.Part1.Name (${Array.from(motorPart1Targets).join(", ")}).`,
       });
     }
   }
@@ -233,11 +374,27 @@ export function checkRbxmxFile(rel, content) {
   return findings;
 }
 
+function isNeonMaterial(material) {
+  if (typeof material !== "string") return false;
+  const norm = material.trim().toLowerCase();
+  return norm === "neon" || norm === "enum.material.neon";
+}
+
 export function checkBlueprintJson(rel, content) {
   let data;
   try {
-    data = JSON.parse(content);
-  } catch {
+    data = JSON.parse(stripBom(content));
+  } catch (err) {
+    if (/blueprint/i.test(basename(rel))) {
+      return [
+        {
+          rule_id: "RBX3D-INVALID-JSON",
+          file: rel,
+          line: 1,
+          message: `Invalid blueprint JSON: ${err instanceof Error ? err.message : String(err)}`,
+        },
+      ];
+    }
     return [];
   }
 
@@ -253,13 +410,17 @@ export function checkBlueprintJson(rel, content) {
 
   const findings = [];
 
-  if (typeof data.meters_per_stud === "number") {
-    if (!Number.isFinite(data.meters_per_stud) || Math.abs(data.meters_per_stud - STUD_METERS) > STUD_TOLERANCE) {
+  if (hasScale) {
+    if (
+      typeof data.meters_per_stud !== "number" ||
+      !Number.isFinite(data.meters_per_stud) ||
+      Math.abs(data.meters_per_stud - STUD_METERS) > STUD_TOLERANCE + FLOAT_EPSILON
+    ) {
       findings.push({
         rule_id: "RBX3D-STUD-SCALE",
         file: rel,
         line: 1,
-        message: `meters_per_stud=${data.meters_per_stud} deviates from 0.28 m/stud (+/- ${STUD_TOLERANCE}).`,
+        message: `meters_per_stud=${JSON.stringify(data.meters_per_stud)} deviates from 0.28 m/stud (+/- ${STUD_TOLERANCE}).`,
       });
     }
   }
@@ -272,7 +433,12 @@ export function checkBlueprintJson(rel, content) {
         : [];
 
     const emissiveRoles = entries
-      .filter(({ role }) => role !== null && typeof role === "object" && (role.emissive === true || role.material === "Neon"))
+      .filter(
+        ({ role }) =>
+          role !== null &&
+          typeof role === "object" &&
+          (role.emissive === true || isNeonMaterial(role.material)),
+      )
       .map(({ key }) => key);
 
     if (emissiveRoles.length > 1) {

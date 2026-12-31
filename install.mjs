@@ -154,7 +154,7 @@ export function discoverBundle(bundleRoot) {
   if (!slug && existsSync(skillsDir)) {
     const dirs = readdirSync(skillsDir, { withFileTypes: true })
       .filter((d) => d.isDirectory())
-      .sort((a, b) => a.name.localeCompare(b.name));
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     if (dirs.length > 0) slug = dirs[0].name;
   }
   if (!slug) {
@@ -284,7 +284,24 @@ function prepareCopyDestDir(destDir, ownedPaths, rootDir = destDir) {
 
 function isMutableMemoryPath(dest, rootDir) {
   const rel = relative(resolve(rootDir), resolve(dest)).replaceAll("\\", "/");
-  return MUTABLE_MEMORY_REL_PATHS.has(rel);
+  const key = isWindows ? rel.toLowerCase() : rel;
+  return MUTABLE_MEMORY_REL_PATHS.has(key);
+}
+
+function isProtectedMutableMemoryEntry(entryPath, allowedRoots) {
+  const resolvedEntry = resolve(entryPath);
+  for (const root of allowedRoots) {
+    if (!isPathInsideDir(resolvedEntry, root)) continue;
+    if (isMutableMemoryPath(resolvedEntry, root)) return true;
+    const rel = relative(resolve(root), resolvedEntry).replaceAll("\\", "/");
+    const parts = rel.split("/");
+    if (parts.length === 3) {
+      const tail = `${parts[1]}/${parts[2]}`;
+      const key = isWindows ? tail.toLowerCase() : tail;
+      if (MUTABLE_MEMORY_REL_PATHS.has(key)) return true;
+    }
+  }
+  return false;
 }
 
 function safeCopyFile(src, dest, rootDir, ownedEntries, ownedHashByPath) {
@@ -550,6 +567,10 @@ export function uninstallBundle(options = {}) {
       if (!isAllowedUninstallPath(entry.path, allowedRoots)) {
         retained.push({ path: entry.path, reason: "outside-allowed-root" });
         remaining.push(entry);
+        continue;
+      }
+      if (isProtectedMutableMemoryEntry(entry.path, allowedRoots)) {
+        retained.push({ path: entry.path, reason: "mutable-memory" });
         continue;
       }
       const st = lstatOrNull(entry.path);

@@ -51,7 +51,7 @@ Inspects `node`, `python`, `cargo`, `agy`, `engram`, `GEMINI_API_KEY`, Chromium/
 4.  Run deterministic candidate checks (`stage 0` static security/hermeticity, `stage 1` `evals/evals.json` assertions):
     ```bash
     workflow-creator eval --spec <spec.json> --candidate <candidate-dir> --stage 0 --json
-    workflow-creator eval --spec <spec.json> --candidate <candidate-dir> --stage 1 --json
+    workflow-creator eval --spec <spec.json> --candidate <candidate-dir> --stage 1 --allow-exec --json
     ```
 5.  Run a live preview session (or `--prepare-only` for lease reaping and log watermarks only):
     ```bash
