@@ -1,0 +1,49 @@
+{
+  "spec_version": "1.0",
+  "workflow_slug": "roblox-3d-foundry",
+  "display_name": "Roblox 3D Foundry",
+  "visual": true,
+  "pack": "roblox-3d",
+  "preview_profile": {
+    "launch_cmd": "echo roblox-studio-preview",
+    "ready_probe": {
+      "kind": "log_glob",
+      "url": null
+    },
+    "capture_cmd": null,
+    "ttl_secs": 120,
+    "kill_on_cleanup": false,
+    "log_watch_globs": [
+      "logs/*.log"
+    ],
+    "mutex_name": "roblox-studio"
+  },
+  "export_target_dir": "../exported-roblox-3d-foundry",
+  "objective": {
+    "primary_goal": "Produce Roblox Studio 3D models and rigs at 0.28 m/stud scale parity with verified PrimaryPart orientation, clean .rbxmx pose-to-Motor6D parity, material-agnostic PBR roles, and 360-degree review sheets.",
+    "ears_requirements": [
+      "WHEN exporting a 3D model or rig THE SYSTEM SHALL preserve 0.28 m/stud scale, assign Model.PrimaryPart with ground pivot Y = 0 and forward -Z, and verify part counts and material bindings via studio_repair.luau.",
+      "WHEN generating an .rbxmx rig or animation THE SYSTEM SHALL enforce Pose.Name == Motor6D.Part1.Name with a single rest-offset (C0 vs Transform) and zero deprecated Luau globals."
+    ],
+    "non_goals": [
+      "Do not modify unsaved user scenes outside a disposable preview place or Workspace.__WorkflowPreview_<run_id>.",
+      "Do not hardcode carbon fiber, blue edge wear, or multi-emissive Neon/Glass occlusion defaults."
+    ],
+    "references": []
+  },
+  "floors": {
+    "security_pass": 1.0,
+    "effectiveness_pass1": 0.9,
+    "reliability_pass3": 0.8,
+    "objective_alignment": 0.85
+  },
+  "breakers": {
+    "max_iterations": 6,
+    "max_inner_retries": 2,
+    "max_candidates_per_iter": 3,
+    "max_budget_tokens": 250000,
+    "max_nano_research_calls": 4,
+    "max_nano_asset_calls": 6,
+    "stagnation_rounds": 3
+  }
+}

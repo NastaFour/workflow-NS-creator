@@ -1,6 +1,6 @@
 # Evaluation Rubrics & Built-In Domain Packs
 
-This reference accompanies `skills/workflow-creator/SKILL.md` with the 6-axis evaluation funnel and the 3 declarative Domain Packs bundled in Workflow Creator.
+This reference accompanies `skills/workflow-creator/SKILL.md` with the 6-axis evaluation funnel and the 4 declarative Domain Packs bundled in Workflow Creator.
 
 ## Staged 6-Axis Evaluation Funnel
 
@@ -19,3 +19,4 @@ This reference accompanies `skills/workflow-creator/SKILL.md` with the 6-axis ev
 | **`web-localhost`** | Frontend sites, portfolios, web apps | `http_get` on ephemeral `127.0.0.1` port | `kill_on_cleanup: true` (OS Job Object / process group) | Optional `optimize-webp.mjs` asset helper |
 | **`assisted-external`** | Unity, Unreal Engine, Hytale, unbridged engines | `log_glob` (`Editor.log`, `Saved/Logs/*.log`, `logs/*.log`) | `kill_on_cleanup: false` (never kills user-owned editors) | Byte-offset + mtime log watermark deltas |
 | **`roblox-vfx`** | Roblox Studio particle & VFX authoring | `log_glob` (`logs/*.log`) | `kill_on_cleanup: false` + `roblox-studio` advisory mutex | `check-luau-floors.mjs` deterministic Luau checker, half-width emitter sizing, `FX` collision group, 4-phase filmstrip guide |
+| **`roblox-3d`** | Roblox Studio 3D models & rigs | `log_glob` (`logs/*.log`) | `kill_on_cleanup: false` + `roblox-studio` advisory mutex | `check-roblox-3d-floors.mjs` checker, `0.28 m/stud` scale parity, `PrimaryPart` `Y=0`/`-Z` rules, `.rbxmx` Pose/Motor6D parity, 360° review sheet guide |

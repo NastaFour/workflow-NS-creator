@@ -1,0 +1,23 @@
+{
+  "pack_version": "1.0",
+  "name": "roblox-3d",
+  "pack": "roblox-3d",
+  "display_name": "Roblox 3D Models & Rigs",
+  "visual": true,
+  "supports_webp_helper": false,
+  "preview_profile": {
+    "launch_cmd": "echo roblox-studio-preview",
+    "ready_probe": {
+      "kind": "log_glob",
+      "url": null
+    },
+    "capture_cmd": null,
+    "ttl_secs": 120,
+    "kill_on_cleanup": false,
+    "log_watch_globs": [
+      "logs/*.log"
+    ],
+    "mutex_name": "roblox-studio"
+  },
+  "rules_file": "rules.md"
+}
