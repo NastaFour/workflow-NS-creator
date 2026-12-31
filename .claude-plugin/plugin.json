@@ -1,7 +1,7 @@
 {
   "name": "workflow-creator",
-  "version": "0.1.0",
-  "description": "Local-first multi-host workflow compiler that builds, validates, previews, and exports standalone self-learning agent workflows protected by prompt-shield.",
+  "version": "0.2.0",
+  "description": "Local-first multi-host workflow compiler that builds, audits, previews, and exports standalone self-learning agent workflows protected by prompt-shield.",
   "author": {
     "name": "NastaFour"
   },

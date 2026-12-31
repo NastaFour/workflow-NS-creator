@@ -5,8 +5,8 @@ license: MIT
 allowed-tools: Read Write Edit Glob Grep Bash(cargo:*) Bash(node:*) Bash(python:*) Bash(agy:*)
 metadata:
   author: NastaFour
-  version: "0.1.0"
-  trigger: ["workflow creator", "create workflow", "export workflow", "crear workflow", "exportar workflow"]
+  version: "0.2.0"
+  trigger: ["workflow creator", "create workflow", "export workflow", "audit workflow", "crear workflow", "exportar workflow"]
 ---
 
 # Workflow Creator
@@ -40,7 +40,7 @@ Inspects `node`, `python`, `cargo`, `agy`, `engram`, `GEMINI_API_KEY`, Chromium/
 1.  Gather the goal, non-goals, references, and target export directory (up to 5 questions).
 2.  Initialize a specification file:
     ```bash
-    workflow-creator init --slug <kebab-slug> --pack <web-localhost|assisted-external|roblox-vfx> --out <spec.json> --json
+    workflow-creator init --slug <kebab-slug> --pack <web-localhost|assisted-external|roblox-vfx|roblox-3d> --out <spec.json> --json
     ```
 3.  Advance the resumable host-bridge loop one step at a time (each step emits `{ status, run_id, iter, next_action, eta, payload }`):
     ```bash
@@ -53,32 +53,39 @@ Inspects `node`, `python`, `cargo`, `agy`, `engram`, `GEMINI_API_KEY`, Chromium/
     workflow-creator eval --spec <spec.json> --candidate <candidate-dir> --stage 0 --json
     workflow-creator eval --spec <spec.json> --candidate <candidate-dir> --stage 1 --json
     ```
-5.  Prepare a live preview session (reaping stale leases, acquiring optional mutex, and capturing log watermarks):
+5.  Run a live preview session (or `--prepare-only` for lease reaping and log watermarks only):
     ```bash
-    workflow-creator preview --spec <spec.json> --run-id <run-id> [--workdir <dir>] --json
+    workflow-creator preview --spec <spec.json> --run-id <run-id> [--workdir <dir>] [--prepare-only] [--duration-secs <n>] --json
     ```
 6.  Open the `127.0.0.1` Review Studio (or pass `--headless [--feedback-file <file.json>]` over SSH):
     ```bash
     workflow-creator review --run-id <run-id> --pack <pack> [--headless] --json
     ```
-7.  Export the validated standalone bundle outside the compiler directory:
+7.  Export the validated standalone bundle outside the compiler directory (optionally overlaying a candidate directory with `--from-dir`):
     ```bash
-    workflow-creator export --spec <spec.json> --run-id <run-id> --target <export-parent-dir> --force --json
+    workflow-creator export --spec <spec.json> --run-id <run-id> --target <export-parent-dir> [--from-dir <candidate-dir>] --force --json
     ```
     *   Exit `0`: success.
     *   Exit `1`: runtime or Stage-1 evaluation failure.
     *   Exit `2`: invalid specification or CLI arguments.
     *   Exit `3`: `SECURITY_BLOCKED` or `QUARANTINED` — resolve findings before retrying.
     *   Exit `4`: circuit breaker reached (`FAILED_BUDGET` or `STAGNATED`).
+8.  Audit any exported standalone bundle (manifest SHA-256 integrity, version sync, `SKILL.md` token budget, memory JSONL health, and dual-mode `evals.json` paths):
+    ```bash
+    workflow-creator audit --bundle <bundle-dir> [--fix-manifest] [--strict] [--json]
+    ```
 
-See [references/rubrics-and-packs.md](references/rubrics-and-packs.md) for the 6-axis evaluation rubric and built-in Domain Packs (`web-localhost`, `assisted-external`, `roblox-vfx`).
+See [references/rubrics-and-packs.md](references/rubrics-and-packs.md) for the 6-axis evaluation rubric and built-in Domain Packs (`web-localhost`, `assisted-external`, `roblox-vfx`, `roblox-3d`).
 
 ### 3. Run & Evolve Modes (Inside Exported Bundles)
 
-Exported bundles run independently using their own `skills/<slug>/SKILL.md`, `config.default.json`, `evals/evals.json`, `scripts/_kernel/verify-floors.mjs`, and `scripts/_kernel/memory.mjs` (or `engram` CLI when installed):
+Exported bundles run independently using their own `skills/<slug>/SKILL.md`, `config.default.json`, `evals/evals.json`, `scripts/_kernel/verify-floors.mjs`, and `scripts/_kernel/memory.mjs` (or `engram` CLI when installed). Keep `SKILL.md` lean (`<= 3,000` estimated tokens): persist lessons in `memory/observations.jsonl` instead of appending changelogs to `SKILL.md`.
 
 ```bash
 node skills/<slug>/scripts/_kernel/verify-floors.mjs --json
+node skills/<slug>/scripts/_kernel/memory.mjs save --topic-key "<scope/topic>" --title "<title>" --layer <floor_invariant|approved_preset|anti_anchor> --content "<lesson>"
+node skills/<slug>/scripts/_kernel/memory.mjs teach --file <lessons.json> --json
+node skills/<slug>/scripts/_kernel/memory.mjs consolidate --json
 node skills/<slug>/scripts/_kernel/memory.mjs inspect --json
 node skills/<slug>/scripts/_kernel/memory.mjs search "<query>" --anti-anchors --json
 node skills/<slug>/scripts/_kernel/memory.mjs forget "<topic_key>"
@@ -93,4 +100,4 @@ node skills/<slug>/scripts/_kernel/memory.mjs variance 0.35
 workflow-creator export --spec <spec.json> --run-id <run-id> --target <export-parent-dir> --update-scripts --json
 ```
 
-Updates only `_kernel/memory.mjs`, `_kernel/verify-floors.mjs`, and `install.mjs`, leaving `config.default.json`, `memory/observations.jsonl`, `SKILL.md`, and `evals/evals.json` intact.
+Updates only `_kernel/*` (including pack checkers) and `install.mjs`, refreshes `skills/<slug>/references/workflow.manifest.json`, and leaves `config.default.json`, `memory/observations.jsonl`, `memory/state.json`, `SKILL.md`, and `evals/evals.json` intact.
