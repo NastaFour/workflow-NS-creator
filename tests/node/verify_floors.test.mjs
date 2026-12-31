@@ -4,7 +4,12 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { evaluateCase, resolveConfinedTarget, runFloorVerification } from "../../templates/verify-floors.mjs";
+import {
+  evaluateCase,
+  resolveConfinedTarget,
+  runFloorVerification,
+  scrubSecretEnvVars,
+} from "../../templates/verify-floors.mjs";
 
 test("verify-floors evaluates all 4 deterministic assertion kinds", () => {
   const workdir = mkdtempSync(join(tmpdir(), "wc-floors-test-"));
@@ -210,6 +215,123 @@ test("JDC-01 R2: resolveConfinedTarget rejects . and ./ while allowing ..notes.t
     const ok = evaluateCase({ id: "dotnotes", kind: "file_exists", target: "..notes.txt" }, workdir);
     assert.equal(ok.pass, true);
   } finally {
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("v0.2.0: dual-mode skills/<slug>/ path remapping works in flattened skill-mode for files and command_exit_zero", () => {
+  const workdir = mkdtempSync(join(tmpdir(), "wc-floors-dual-"));
+  try {
+    mkdirSync(join(workdir, "scripts"), { recursive: true });
+    writeFileSync(join(workdir, "SKILL.md"), "---\nname: my-flow\ndescription: demo\n---\n");
+    writeFileSync(join(workdir, "scripts", "check.mjs"), "process.exit(0);\n");
+    writeFileSync(join(workdir, "output.json"), JSON.stringify({ ok: true }));
+
+    const fileRes = evaluateCase(
+      { id: "dm-file", kind: "file_exists", target: "skills/my-flow/output.json" },
+      workdir,
+    );
+    assert.equal(fileRes.pass, true, fileRes.detail);
+
+    const jsonRes = evaluateCase(
+      { id: "dm-json", kind: "json_key_equals", target: "skills/my-flow/output.json", pattern: "ok", expected: true },
+      workdir,
+    );
+    assert.equal(jsonRes.pass, true, jsonRes.detail);
+
+    const cmdRes = evaluateCase(
+      { id: "dm-cmd", kind: "command_exit_zero", cmd: [process.execPath, "skills/my-flow/scripts/check.mjs"] },
+      workdir,
+    );
+    assert.equal(cmdRes.pass, true, cmdRes.detail);
+
+    // Plugin-mode directory layout must NOT strip skills/<slug>/ when skills/<slug> exists.
+    mkdirSync(join(workdir, "skills", "my-flow"), { recursive: true });
+    const noStripRes = evaluateCase(
+      { id: "dm-plugin", kind: "file_exists", target: "skills/my-flow/output.json" },
+      workdir,
+    );
+    assert.equal(noStripRes.pass, false);
+  } finally {
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("v0.2.0: malformed JSON and invalid regex fail cleanly without throwing", () => {
+  const workdir = mkdtempSync(join(tmpdir(), "wc-floors-bad-inputs-"));
+  try {
+    writeFileSync(join(workdir, "broken.json"), "{not valid json");
+    writeFileSync(join(workdir, "notes.txt"), "hello world");
+
+    const badJson = evaluateCase(
+      { id: "bad-json", kind: "json_key_equals", target: "broken.json", pattern: "a", expected: 1 },
+      workdir,
+    );
+    assert.equal(badJson.pass, false);
+    assert.ok(badJson.detail.startsWith("invalid json:"), badJson.detail);
+
+    const badRegex = evaluateCase(
+      { id: "bad-regex", kind: "regex_absent", target: "notes.txt", pattern: "[unclosed" },
+      workdir,
+    );
+    assert.equal(badRegex.pass, false);
+    assert.ok(badRegex.detail.startsWith("invalid regex:"), badRegex.detail);
+  } finally {
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("v0.2.0: scrubSecretEnvVars strips credentials from command_exit_zero child env", () => {
+  const scrubbed = scrubSecretEnvVars({
+    PATH: "/usr/bin",
+    SAFE_VAR: "keep",
+    GEMINI_API_KEY: "secret",
+    OPENAI_API_KEY: "secret",
+    ANTHROPIC_API_KEY: "secret",
+    GITHUB_TOKEN: "secret",
+    GH_TOKEN: "secret",
+    GOOGLE_APPLICATION_CREDENTIALS: "/path/key.json",
+    AWS_ACCESS_KEY_ID: "secret",
+    AZURE_CLIENT_ID: "secret",
+    GCP_PROJECT: "secret",
+    CUSTOM_API_KEY: "secret",
+    MY_SECRET: "secret",
+    SERVICE_TOKEN: "secret",
+    DB_PASSWORD: "secret",
+  });
+  assert.deepEqual(scrubbed, { PATH: "/usr/bin", SAFE_VAR: "keep" });
+
+  const workdir = mkdtempSync(join(tmpdir(), "wc-floors-env-"));
+  const savedKeys = {
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY,
+    MY_CUSTOM_TOKEN: process.env.MY_CUSTOM_TOKEN,
+    SAFE_FLOOR_MARKER: process.env.SAFE_FLOOR_MARKER,
+  };
+  try {
+    process.env.GEMINI_API_KEY = "leak-me";
+    process.env.AWS_SECRET_ACCESS_KEY = "leak-me";
+    process.env.MY_CUSTOM_TOKEN = "leak-me";
+    process.env.SAFE_FLOOR_MARKER = "present";
+
+    const check = evaluateCase(
+      {
+        id: "env-scrub",
+        kind: "command_exit_zero",
+        cmd: [
+          process.execPath,
+          "-e",
+          "if (process.env.GEMINI_API_KEY || process.env.AWS_SECRET_ACCESS_KEY || process.env.MY_CUSTOM_TOKEN) process.exit(2); if (process.env.SAFE_FLOOR_MARKER !== 'present') process.exit(3);",
+        ],
+      },
+      workdir,
+    );
+    assert.equal(check.pass, true, check.detail);
+  } finally {
+    for (const [k, v] of Object.entries(savedKeys)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
     rmSync(workdir, { recursive: true, force: true });
   }
 });

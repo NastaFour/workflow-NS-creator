@@ -398,3 +398,99 @@ test("JDC-04 R2: mode=skill copy install copies memory/ and records its entries 
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test("v0.2.0: plugin-mode and skill-mode preserve mutable memory across legacy receipt upgrades and uninstall", () => {
+  const base = mkdtempSync(join(tmpdir(), "wc-inst-mem-upgrade-"));
+  const bundleRoot = join(base, "bundle");
+  const skillDir = join(bundleRoot, "skills", "flow-mem");
+  const targetDir = join(base, "target");
+  mkdirSync(skillDir, { recursive: true });
+  mkdirSync(join(bundleRoot, "memory"), { recursive: true });
+  mkdirSync(targetDir, { recursive: true });
+  writeFileSync(join(bundleRoot, "plugin.json"), JSON.stringify({ name: "flow-mem", version: "0.2.0" }));
+  writeFileSync(join(bundleRoot, "memory", "README.md"), "# Memory v1\n");
+  writeFileSync(join(bundleRoot, "memory", "observations.jsonl"), "");
+  writeFileSync(join(bundleRoot, "memory", "state.json"), JSON.stringify({ schema_version: "1.0", freeze_learning: false }));
+  writeFileSync(join(skillDir, "SKILL.md"), "---\nname: flow-mem\ndescription: v1\n---\n");
+
+  try {
+    // 1. Plugin-mode install seeds memory files WITHOUT tracking them in receipt, while README.md IS tracked.
+    const pluginInstall = installBundle({ bundleRoot, target: targetDir });
+    const pluginDest = join(targetDir, "flow-mem");
+    const pluginObs = join(pluginDest, "memory", "observations.jsonl");
+    const pluginState = join(pluginDest, "memory", "state.json");
+    const pluginReadme = join(pluginDest, "memory", "README.md");
+    assert.ok(existsSync(pluginObs));
+    assert.ok(existsSync(pluginState));
+    assert.ok(existsSync(pluginReadme));
+
+    const pluginReceipt = JSON.parse(readFileSync(pluginInstall.receiptPath, "utf8"));
+    assert.equal(pluginReceipt.entries.some((e) => e.path === pluginObs), false);
+    assert.equal(pluginReceipt.entries.some((e) => e.path === pluginState), false);
+    assert.equal(pluginReceipt.entries.some((e) => e.path === pluginReadme), true);
+
+    // Simulate legacy v0.1.0 receipt that erroneously recorded hashes for observations.jsonl & state.json.
+    pluginReceipt.entries.push(
+      { path: pluginObs, kind: "file", sha256: "legacy-old-obs-hash" },
+      { path: pluginState, kind: "file", sha256: "legacy-old-state-hash" },
+    );
+    writeFileSync(pluginInstall.receiptPath, JSON.stringify(pluginReceipt, null, 2));
+
+    // User modifies both mutable memory files; source README.md upgrades to v2.
+    writeFileSync(pluginObs, '{"topic_key":"workflow/flow-mem/user-rule"}\n');
+    writeFileSync(pluginState, JSON.stringify({ schema_version: "1.0", freeze_learning: true, variance_level: 0.9 }));
+    writeFileSync(join(bundleRoot, "memory", "README.md"), "# Memory v2\n");
+
+    // Upgrade must succeed without overwriting user memory, while updating README.md and dropping legacy memory entries.
+    installBundle({ bundleRoot, target: targetDir });
+    assert.equal(readFileSync(pluginObs, "utf8"), '{"topic_key":"workflow/flow-mem/user-rule"}\n');
+    assert.equal(JSON.parse(readFileSync(pluginState, "utf8")).variance_level, 0.9);
+    assert.equal(readFileSync(pluginReadme, "utf8"), "# Memory v2\n");
+
+    const upgradedReceipt = JSON.parse(readFileSync(pluginInstall.receiptPath, "utf8"));
+    assert.equal(upgradedReceipt.entries.some((e) => e.path === pluginObs), false);
+    assert.equal(upgradedReceipt.entries.some((e) => e.path === pluginState), false);
+    assert.equal(upgradedReceipt.entries.some((e) => e.path === pluginReadme), true);
+
+    // Uninstall removes README.md while preserving mutable memory files.
+    const pluginUninst = uninstallBundle({ target: targetDir, slug: "flow-mem" });
+    assert.equal(pluginUninst.retained.length, 0);
+    assert.equal(existsSync(pluginReadme), false);
+    assert.equal(existsSync(pluginObs), true);
+    assert.equal(existsSync(pluginState), true);
+
+    // 2. Skill-mode install, upgrade, and uninstall also preserve mutable memory.
+    const skillTarget = join(base, "skill-target");
+    mkdirSync(skillTarget, { recursive: true });
+    const skillInstall = installBundle({ bundleRoot, target: skillTarget, tools: ["claude-code"], symlink: false });
+    const skillDest = join(skillTarget, ".claude", "skills", "flow-mem");
+    const skillObs = join(skillDest, "memory", "observations.jsonl");
+    const skillState = join(skillDest, "memory", "state.json");
+    const skillReadme = join(skillDest, "memory", "README.md");
+
+    const skillReceipt = JSON.parse(readFileSync(skillInstall.receiptPath, "utf8"));
+    assert.equal(skillReceipt.entries.some((e) => e.path === skillObs), false);
+    assert.equal(skillReceipt.entries.some((e) => e.path === skillState), false);
+    assert.equal(skillReceipt.entries.some((e) => e.path === skillReadme), true);
+
+    skillReceipt.entries.push(
+      { path: skillObs, kind: "file", sha256: "legacy-skill-obs" },
+      { path: skillState, kind: "file", sha256: "legacy-skill-state" },
+    );
+    writeFileSync(skillInstall.receiptPath, JSON.stringify(skillReceipt, null, 2));
+    writeFileSync(skillObs, '{"topic_key":"workflow/flow-mem/skill-user"}\n');
+    writeFileSync(skillState, JSON.stringify({ schema_version: "1.0", freeze_learning: false, variance_level: 0.2 }));
+
+    installBundle({ bundleRoot, target: skillTarget, tools: ["claude-code"], symlink: false });
+    assert.equal(readFileSync(skillObs, "utf8"), '{"topic_key":"workflow/flow-mem/skill-user"}\n');
+    assert.equal(JSON.parse(readFileSync(skillState, "utf8")).variance_level, 0.2);
+
+    const skillUninst = uninstallBundle({ target: skillTarget, slug: "flow-mem" });
+    assert.equal(skillUninst.retained.length, 0);
+    assert.equal(existsSync(skillReadme), false);
+    assert.equal(existsSync(skillObs), true);
+    assert.equal(existsSync(skillState), true);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});

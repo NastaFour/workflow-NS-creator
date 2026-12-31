@@ -27,6 +27,10 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const RECEIPT_FILENAME = ".install-receipt.json";
+const MUTABLE_MEMORY_REL_PATHS = new Set([
+  "memory/observations.jsonl",
+  "memory/state.json",
+]);
 const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const WINDOWS_RESERVED_SLUGS = new Set([
   "con", "prn", "aux", "nul",
@@ -148,7 +152,9 @@ export function discoverBundle(bundleRoot) {
   }
   const skillsDir = join(bundleRoot, "skills");
   if (!slug && existsSync(skillsDir)) {
-    const dirs = readdirSync(skillsDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+    const dirs = readdirSync(skillsDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .sort((a, b) => a.name.localeCompare(b.name));
     if (dirs.length > 0) slug = dirs[0].name;
   }
   if (!slug) {
@@ -276,16 +282,26 @@ function prepareCopyDestDir(destDir, ownedPaths, rootDir = destDir) {
   }
 }
 
+function isMutableMemoryPath(dest, rootDir) {
+  const rel = relative(resolve(rootDir), resolve(dest)).replaceAll("\\", "/");
+  return MUTABLE_MEMORY_REL_PATHS.has(rel);
+}
+
 function safeCopyFile(src, dest, rootDir, ownedEntries, ownedHashByPath) {
   assertNoSymlinkAncestors(rootDir, dest);
   const resolvedDest = resolve(dest);
   const existing = lstatOrNull(resolvedDest);
+  const mutableMem = isMutableMemoryPath(resolvedDest, rootDir);
   if (existing) {
     if (existing.isSymbolicLink()) {
       throw new Error(`Refusing to overwrite symlink: ${dest}`);
     }
     if (!existing.isFile()) {
       throw new Error(`Refusing to overwrite non-file entry: ${dest}`);
+    }
+    if (mutableMem) {
+      // Preserve mutable runtime memory untouched even if a legacy v0.1.0 receipt tracked it.
+      return;
     }
     if (!ownedHashByPath.has(resolvedDest)) {
       throw new Error(`Refusing to overwrite unowned file: ${dest}`);
@@ -305,7 +321,9 @@ function safeCopyFile(src, dest, rootDir, ownedEntries, ownedHashByPath) {
     throw new Error(`Refusing to write through directory escaping root: ${dest}`);
   }
   copyFileSync(src, resolvedDest);
-  ownedEntries.push({ path: resolvedDest, kind: "file", sha256: sha256File(resolvedDest) });
+  if (!mutableMem) {
+    ownedEntries.push({ path: resolvedDest, kind: "file", sha256: sha256File(resolvedDest) });
+  }
 }
 
 function linkOrCopyDir(srcDir, destDir, useSymlink, dryRun, ownedEntries, ownedPaths = new Set(), ownedHashByPath = new Map(), rootDir = destDir) {
@@ -454,6 +472,12 @@ export function installBundle(options = {}) {
         const prev = existingByPath.get(r.dest);
         if (prev && prev.kind === "link") {
           existingByPath.delete(r.dest);
+        }
+        // Drop legacy receipt ownership of mutable runtime memory so upgrades and uninstalls preserve it.
+        for (const existingPath of Array.from(existingByPath.keys())) {
+          if (isMutableMemoryPath(existingPath, r.dest)) {
+            existingByPath.delete(existingPath);
+          }
         }
       }
     }

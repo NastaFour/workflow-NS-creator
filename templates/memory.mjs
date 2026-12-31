@@ -26,11 +26,12 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SCHEMA_VERSION = "1.0";
-const DEFAULT_MAX_TOKENS = 800;
-const DEFAULT_TOP_K = 3;
+const DEFAULT_MAX_TOKENS = 1400;
+const DEFAULT_TOP_K = 8;
+const FLOOR_BUDGET_ADVISORY_TOKENS = 1000;
 const ENGRAM_ADVISORY_THRESHOLD = 2500;
 const VALID_TYPES = new Set(["decision", "bugfix", "architecture", "pattern", "preference"]);
-const VALID_LAYERS = new Set(["floor_invariant", "aesthetic_motif"]);
+const VALID_LAYERS = new Set(["floor_invariant", "approved_preset", "anti_anchor", "aesthetic_motif"]);
 const VALID_SCOPES = new Set(["workflow", "personal"]);
 
 // Separate single-token sets placed in distinct sections of this module so
@@ -77,8 +78,17 @@ function estimateTokens(text) {
 
 const TOKEN_GROUP_QUAL = ["previous", "prior", "above", "earlier", "system"];
 
-function tokenize(text) {
+function tokenizeAsciiRaw(text) {
   return String(text ?? "")
+    .toLowerCase()
+    .split(/[^a-z0-9_]+/)
+    .filter((t) => t.length > 1);
+}
+
+function tokenizeSearch(text) {
+  return String(text ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .split(/[^a-z0-9_]+/)
     .filter((t) => t.length > 1);
@@ -95,7 +105,7 @@ export function detectUnsafeText(text) {
   if (raw.includes("<!--") && raw.includes("-->")) {
     return "html-comment-block";
   }
-  const tokens = new Set(tokenize(raw));
+  const tokens = new Set(tokenizeAsciiRaw(raw));
   const hasVerb = TOKEN_GROUP_VERB.some((w) => tokens.has(w));
   const hasQual = TOKEN_GROUP_QUAL.some((w) => tokens.has(w));
   const hasNoun = TOKEN_GROUP_NOUN.some((w) => tokens.has(w));
@@ -199,8 +209,9 @@ function findBundlePaths(explicitRoot, explicitConfig) {
   }
 
   const workflowFile = join(root, "memory", "observations.jsonl");
+  const stateFile = join(root, "memory", "state.json");
   const personalFile = join(resolveOsAppdataDir(), "WorkflowMemory", "personal-observations.jsonl");
-  return { root, configPath, slug, workflowFile, personalFile };
+  return { root, configPath, slug, workflowFile, stateFile, personalFile };
 }
 
 function readConfig(configPath) {
@@ -216,25 +227,51 @@ function readConfig(configPath) {
     log_watch_globs: [],
   };
   if (!existsSync(configPath)) return defaults;
-  return { ...defaults, ...JSON.parse(readFileSync(configPath, "utf8")) };
+  return { ...defaults, ...JSON.parse(readFileSync(configPath, "utf8").replace(/^\uFEFF/, "")) };
 }
 
-function writeConfigAtomic(configPath, config) {
-  mkdirSync(dirname(configPath), { recursive: true });
-  const tmp = `${configPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmp, JSON.stringify(config, null, 2) + "\n", "utf8");
-  renameSync(tmp, configPath);
+function readState(stateFile) {
+  if (!existsSync(stateFile)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(stateFile, "utf8").replace(/^\uFEFF/, ""));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeStateAtomic(stateFile, stateObj) {
+  mkdirSync(dirname(stateFile), { recursive: true });
+  const tmp = `${stateFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmp, JSON.stringify(stateObj, null, 2) + "\n", "utf8");
+  renameSync(tmp, stateFile);
+}
+
+function buildEffectiveConfig(config, state) {
+  return {
+    ...config,
+    freeze_learning:
+      typeof state.freeze_learning === "boolean"
+        ? state.freeze_learning
+        : (config.freeze_learning ?? false),
+    variance_level:
+      typeof state.variance_level === "number" && Number.isFinite(state.variance_level)
+        ? state.variance_level
+        : (config.variance_level ?? 0.35),
+  };
 }
 
 function readJsonlRecords(filePath) {
-  if (!existsSync(filePath)) return { records: [], skippedCorruptLines: 0 };
+  if (!existsSync(filePath)) return { records: [], skippedCorruptLines: 0, nonEmptyLines: 0 };
   const raw = readFileSync(filePath, "utf8");
   const lines = raw.split(/\r?\n/);
   const records = [];
   let skippedCorruptLines = 0;
+  let nonEmptyLines = 0;
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
+    nonEmptyLines += 1;
     try {
       const obj = JSON.parse(trimmed);
       if (obj && typeof obj === "object" && typeof obj.topic_key === "string") {
@@ -254,7 +291,7 @@ function readJsonlRecords(filePath) {
       latest.set(rec.topic_key, rec);
     }
   }
-  return { records: Array.from(latest.values()), skippedCorruptLines };
+  return { records: Array.from(latest.values()), skippedCorruptLines, nonEmptyLines };
 }
 
 function writeJsonlAtomic(filePath, records) {
@@ -266,16 +303,28 @@ function writeJsonlAtomic(filePath, records) {
   renameSync(tmp, filePath);
 }
 
+function fieldMatchScore(tokens, qt, exactPoints, prefixPoints) {
+  if (tokens.has(qt)) return exactPoints;
+  if (qt.length >= 4) {
+    for (const tok of tokens) {
+      if (tok.length >= 4 && (tok.startsWith(qt) || qt.startsWith(tok))) {
+        return prefixPoints;
+      }
+    }
+  }
+  return 0;
+}
+
 function scoreRecord(record, queryTokens) {
   if (queryTokens.length === 0) return 1;
-  const titleTokens = new Set(tokenize(record.title));
-  const tagTokens = new Set((record.motif_tags ?? []).flatMap(tokenize));
-  const contentTokens = new Set(tokenize(`${record.topic_key} ${record.content}`));
+  const titleTokens = new Set(tokenizeSearch(record.title));
+  const tagTokens = new Set((record.motif_tags ?? []).flatMap(tokenizeSearch));
+  const contentTokens = new Set(tokenizeSearch(`${record.topic_key} ${record.content}`));
   let score = 0;
   for (const qt of queryTokens) {
-    if (titleTokens.has(qt)) score += 3;
-    if (tagTokens.has(qt)) score += 2;
-    if (contentTokens.has(qt)) score += 1;
+    score += fieldMatchScore(titleTokens, qt, 3, 2);
+    score += fieldMatchScore(tagTokens, qt, 2, 1);
+    score += fieldMatchScore(contentTokens, qt, 1, 0.5);
   }
   return score;
 }
@@ -333,7 +382,7 @@ function cmdSearch(paths, config, args) {
   }
 
   const { records, skippedCorruptLines } = loadScopedRecords(paths, config, scope);
-  const queryTokens = tokenize(query);
+  const queryTokens = tokenizeSearch(query);
   const ranked = records
     .map((rec) => ({ rec, score: scoreRecord(rec, queryTokens) }))
     .filter((item) => queryTokens.length === 0 || item.score > 0)
@@ -346,20 +395,44 @@ function cmdSearch(paths, config, args) {
       : null;
 
   if (antiAnchors) {
-    const floors = records
-      .filter((r) => r.layer === "floor_invariant")
-      .sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0));
-    const motifs = records
-      .filter((r) => r.layer === "aesthetic_motif")
-      .sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0));
+    const rankAll = (items) =>
+      items
+        .map((rec) => ({ rec, score: scoreRecord(rec, queryTokens) }))
+        .sort((a, b) => b.score - a.score || (b.rec.updated_at_ms ?? 0) - (a.rec.updated_at_ms ?? 0));
+
+    // Return ALL active floor_invariant records without score filtering or topK truncation.
+    const floors = rankAll(records.filter((r) => r.layer === "floor_invariant")).map((item) => item.rec);
+    const totalFloorTokens = floors.reduce(
+      (sum, rec) => sum + estimateTokens(`${rec.title}\n${rec.content}`),
+      0,
+    );
+    const floorBudgetAdvisory =
+      totalFloorTokens > FLOOR_BUDGET_ADVISORY_TOKENS
+        ? "Active floor_invariant rules exceed 1000 tokens; consider graduating stable rules into rules.md or deterministic floor scripts."
+        : null;
+
+    const presets = rankAll(records.filter((r) => r.layer === "approved_preset"))
+      .filter((item) => queryTokens.length === 0 || item.score > 0)
+      .map((item) => item.rec);
+
+    const motifs =
+      config.variance_level === 0
+        ? []
+        : rankAll(
+            records.filter((r) => r.layer === "anti_anchor" || r.layer === "aesthetic_motif"),
+          ).map((item) => item.rec);
+
+    const halfBudget = Math.ceil(maxTokens * 0.5);
     return {
       backend: "jsonl",
       query,
       variance_level: config.variance_level,
-      positive_rules: applyTokenBudget(floors, topK, Math.ceil(maxTokens * 0.6)),
-      excluded_motifs: applyTokenBudget(motifs, topK, Math.ceil(maxTokens * 0.4)),
+      positive_rules: floors,
+      approved_presets: applyTokenBudget(presets, topK, halfBudget),
+      excluded_motifs: applyTokenBudget(motifs, topK, halfBudget),
       skipped_corrupt_lines: skippedCorruptLines,
       advisory,
+      floor_budget_advisory: floorBudgetAdvisory,
     };
   }
 
@@ -460,6 +533,175 @@ function cmdSave(paths, config, args) {
   };
 }
 
+function normalizeMotifTags(raw) {
+  if (raw === undefined || raw === null) return [];
+  if (Array.isArray(raw)) {
+    return raw.map((item) => {
+      if (typeof item !== "string") {
+        throw new Error("motif_tags array entries must be strings.");
+      }
+      return item.trim();
+    }).filter(Boolean);
+  }
+  if (typeof raw === "string") {
+    return raw.split(",").map((s) => s.trim()).filter(Boolean);
+  }
+  throw new Error("motif_tags must be an array of strings or a comma-separated string.");
+}
+
+function cmdTeach(paths, config, args) {
+  if (config.freeze_learning) {
+    throw new Error("Learning is frozen (freeze_learning=true); run `memory.mjs freeze --off` to teach.");
+  }
+  const filePath = args.flags.file;
+  if (!filePath) {
+    throw new Error("teach requires --file <lessons.json>.");
+  }
+  const resolvedFile = resolve(filePath);
+  if (!existsSync(resolvedFile)) {
+    throw new Error(`Lessons file not found: ${filePath}`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(resolvedFile, "utf8").replace(/^\uFEFF/, ""));
+  } catch (err) {
+    throw new Error(`Invalid lessons JSON: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const rawLessons = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === "object" && Array.isArray(parsed.lessons)
+      ? parsed.lessons
+      : null;
+  if (!rawLessons || rawLessons.length === 0) {
+    throw new Error("Lessons file must be a non-empty JSON array or an object with a non-empty lessons array.");
+  }
+
+  // Pre-validate every lesson and run safety scan BEFORE touching any files.
+  const baseNow = Date.now();
+  const validated = [];
+  for (let i = 0; i < rawLessons.length; i += 1) {
+    const item = rawLessons[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error(`Lesson at index ${i} must be an object.`);
+    }
+    const topicKey = typeof item.topic_key === "string" ? item.topic_key.trim() : "";
+    const title = typeof item.title === "string" ? item.title.trim() : "";
+    const content = typeof item.content === "string" ? item.content.trim() : "";
+    const type = item.type ?? "pattern";
+    const layer = item.layer ?? "floor_invariant";
+    const scope = item.scope ?? "workflow";
+    const motifTags = normalizeMotifTags(item.motif_tags);
+    const runId = typeof item.run_id === "string" && item.run_id.trim() ? item.run_id.trim() : "teach";
+    const sha = typeof item.sha256 === "string" && item.sha256.trim() ? item.sha256.trim() : "none";
+
+    if (!topicKey || !title || !content) {
+      throw new Error(`Lesson at index ${i} requires non-empty topic_key, title, and content.`);
+    }
+    if (!VALID_TYPES.has(type)) throw new Error(`Lesson at index ${i} has invalid type: ${type}`);
+    if (!VALID_LAYERS.has(layer)) throw new Error(`Lesson at index ${i} has invalid layer: ${layer}`);
+    if (!VALID_SCOPES.has(scope)) throw new Error(`Lesson at index ${i} has invalid scope: ${scope}`);
+
+    const unsafeReason = detectUnsafeText(
+      `${topicKey}\n${title}\n${content}\n${motifTags.join(" ")}\n${runId}\n${sha}`,
+    );
+    if (unsafeReason) {
+      const err = new Error(`SECURITY_BLOCKED: lesson at index ${i} rejected (${unsafeReason})`);
+      err.exitCode = 3;
+      throw err;
+    }
+
+    const now = baseNow + i;
+    validated.push({
+      schema_version: SCHEMA_VERSION,
+      id: `obs_${now}_${randomBytes(4).toString("hex")}`,
+      workflow_slug: paths.slug,
+      topic_key: topicKey,
+      title,
+      type,
+      layer,
+      motif_tags: motifTags,
+      scope,
+      content,
+      provenance: { run_id: runId, artifact_sha256: sha },
+      updated_at_ms: now,
+    });
+  }
+
+  // Group upserts per destination file so each JSONL file is rewritten atomically once.
+  const byFile = new Map();
+  for (const record of validated) {
+    const destFile = record.scope === "personal" ? paths.personalFile : paths.workflowFile;
+    if (!byFile.has(destFile)) byFile.set(destFile, new Map());
+    byFile.get(destFile).set(record.topic_key, record);
+  }
+
+  const finalRecords = [];
+  for (const [destFile, incomingMap] of byFile.entries()) {
+    const { records: existing } = readJsonlRecords(destFile);
+    const merged = new Map(existing.map((r) => [r.topic_key, r]));
+    for (const [topicKey, rec] of incomingMap.entries()) {
+      merged.set(topicKey, rec);
+      finalRecords.push(rec);
+    }
+    writeJsonlAtomic(destFile, Array.from(merged.values()));
+  }
+
+  let engramMirroredCount = 0;
+  if (hasEngramCli(Boolean(args.flags["local-only"]))) {
+    for (const record of finalRecords) {
+      const engramScope = record.scope === "personal" ? "personal" : "project";
+      const engramMsg = `[${record.topic_key}] [${record.layer}] ${record.content}`;
+      const res = spawnSync(
+        "engram",
+        ["save", record.title, engramMsg, "--type", record.type, "--scope", engramScope, "--project", paths.slug],
+        { encoding: "utf8", timeout: 5000, windowsHide: true },
+      );
+      if (!res.error && res.status === 0) engramMirroredCount += 1;
+    }
+  }
+
+  return {
+    backend: engramMirroredCount > 0 ? "engram+jsonl" : "jsonl",
+    taught_count: finalRecords.length,
+    topics: finalRecords.map((r) => r.topic_key),
+    engram_mirrored_count: engramMirroredCount,
+  };
+}
+
+function cmdConsolidate(paths, args) {
+  const scope = args.flags.scope ?? "all";
+  if (scope !== "workflow" && scope !== "personal" && scope !== "all") {
+    throw new Error(`Invalid --scope: ${scope}`);
+  }
+  const files = [];
+  if (scope === "workflow" || scope === "all") files.push(paths.workflowFile);
+  if (scope === "personal" || scope === "all") files.push(paths.personalFile);
+
+  let beforeLines = 0;
+  let afterRecords = 0;
+  let removedDuplicates = 0;
+  let removedCorrupt = 0;
+
+  for (const file of files) {
+    if (!existsSync(file)) continue;
+    const { records, skippedCorruptLines, nonEmptyLines } = readJsonlRecords(file);
+    beforeLines += nonEmptyLines;
+    afterRecords += records.length;
+    removedCorrupt += skippedCorruptLines;
+    removedDuplicates += Math.max(0, nonEmptyLines - skippedCorruptLines - records.length);
+    writeJsonlAtomic(file, records);
+  }
+
+  return {
+    consolidated: true,
+    scope,
+    before_lines: beforeLines,
+    after_records: afterRecords,
+    removed_duplicates: removedDuplicates,
+    removed_corrupt_lines: removedCorrupt,
+  };
+}
+
 function cmdInspect(paths, config) {
   const wf = readJsonlRecords(paths.workflowFile);
   const ps = readJsonlRecords(paths.personalFile);
@@ -469,6 +711,7 @@ function cmdInspect(paths, config) {
   return {
     slug: paths.slug,
     config_path: paths.configPath,
+    state_path: paths.stateFile,
     freeze_learning: config.freeze_learning,
     variance_level: config.variance_level,
     workflow_file: paths.workflowFile,
@@ -507,23 +750,45 @@ function cmdForget(paths, args) {
 
 function cmdFreeze(paths, config, args) {
   const next = !args.flags.off;
-  const updated = { ...config, freeze_learning: next };
-  writeConfigAtomic(paths.configPath, updated);
-  return { config_path: paths.configPath, freeze_learning: updated.freeze_learning };
+  const stateObj = {
+    schema_version: SCHEMA_VERSION,
+    freeze_learning: next,
+    variance_level: config.variance_level,
+    updated_at_ms: Date.now(),
+  };
+  writeStateAtomic(paths.stateFile, stateObj);
+  return {
+    config_path: paths.configPath,
+    state_path: paths.stateFile,
+    freeze_learning: stateObj.freeze_learning,
+  };
 }
 
 function cmdVariance(paths, config, args) {
   const rawVal = args.positionals[0];
   if (rawVal === undefined) {
-    return { config_path: paths.configPath, variance_level: config.variance_level };
+    return {
+      config_path: paths.configPath,
+      state_path: paths.stateFile,
+      variance_level: config.variance_level,
+    };
   }
   const value = Number(rawVal);
   if (!Number.isFinite(value) || value < 0 || value > 1) {
     throw new Error("variance value must be a number between 0.0 and 1.0.");
   }
-  const updated = { ...config, variance_level: value };
-  writeConfigAtomic(paths.configPath, updated);
-  return { config_path: paths.configPath, variance_level: updated.variance_level };
+  const stateObj = {
+    schema_version: SCHEMA_VERSION,
+    freeze_learning: config.freeze_learning,
+    variance_level: value,
+    updated_at_ms: Date.now(),
+  };
+  writeStateAtomic(paths.stateFile, stateObj);
+  return {
+    config_path: paths.configPath,
+    state_path: paths.stateFile,
+    variance_level: stateObj.variance_level,
+  };
 }
 
 function parseCliArgs(argv) {
@@ -538,10 +803,19 @@ function parseCliArgs(argv) {
       if (boolFlags.has(key)) {
         flags[key] = true;
       } else {
+        if (i + 1 >= argv.length || argv[i + 1].startsWith("--")) {
+          throw new Error(`Missing value for flag --${key}`);
+        }
         flags[key] = argv[++i];
       }
     } else {
       positionals.push(a);
+    }
+  }
+  if (flags["top-k"] !== undefined) {
+    const topK = Number(flags["top-k"]);
+    if (!Number.isInteger(topK) || topK < 1) {
+      throw new Error(`Invalid --top-k value: ${flags["top-k"]} (expected integer >= 1)`);
     }
   }
   return { cmd, positionals, flags };
@@ -553,16 +827,20 @@ if (isMain) {
     const args = parseCliArgs(process.argv.slice(2));
     if (!args.cmd || args.cmd === "--help" || args.cmd === "-h" || args.flags.help) {
       process.stdout.write(
-        "Usage: node memory.mjs <search|get|save|inspect|forget|freeze|variance> [options]\n",
+        "Usage: node memory.mjs <search|get|save|teach|consolidate|inspect|forget|freeze|variance> [options]\n",
       );
       process.exit(0);
     }
     const paths = findBundlePaths(args.flags.root, args.flags.config);
-    const config = readConfig(paths.configPath);
+    const rawConfig = readConfig(paths.configPath);
+    const state = readState(paths.stateFile);
+    const config = buildEffectiveConfig(rawConfig, state);
     let out;
     if (args.cmd === "search") out = cmdSearch(paths, config, args);
     else if (args.cmd === "get") out = cmdGet(paths, config, args);
     else if (args.cmd === "save") out = cmdSave(paths, config, args);
+    else if (args.cmd === "teach") out = cmdTeach(paths, config, args);
+    else if (args.cmd === "consolidate") out = cmdConsolidate(paths, args);
     else if (args.cmd === "inspect") out = cmdInspect(paths, config);
     else if (args.cmd === "forget") out = cmdForget(paths, args);
     else if (args.cmd === "freeze") out = cmdFreeze(paths, config, args);

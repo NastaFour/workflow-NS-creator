@@ -11,8 +11,170 @@
 
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+
+const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const WINDOWS_RESERVED_SLUGS = new Set([
+  "con", "prn", "aux", "nul",
+  "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+  "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+]);
+const SECRET_ENV_EXACT = new Set([
+  "GEMINI_API_KEY",
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+]);
+const SECRET_ENV_PREFIXES = ["AWS_", "AZURE_", "GCP_"];
+const SECRET_ENV_SUFFIXES = ["_API_KEY", "_SECRET", "_TOKEN", "_PASSWORD"];
+
+function isValidSlug(slug) {
+  return (
+    typeof slug === "string" &&
+    slug.length >= 1 &&
+    slug.length <= 64 &&
+    SLUG_RE.test(slug) &&
+    !WINDOWS_RESERVED_SLUGS.has(slug)
+  );
+}
+
+function readSkillSlugFromDir(skillDir) {
+  if (!skillDir || !existsSync(skillDir)) return null;
+  const pluginJsonPath = join(skillDir, "plugin.json");
+  if (existsSync(pluginJsonPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(pluginJsonPath, "utf8"));
+      const candidate = typeof parsed.name === "string" ? parsed.name.trim() : "";
+      if (isValidSlug(candidate)) return candidate;
+    } catch {
+      // Fall through to SKILL.md or directory name.
+    }
+  }
+  const skillMdPath = join(skillDir, "SKILL.md");
+  if (existsSync(skillMdPath)) {
+    try {
+      const raw = readFileSync(skillMdPath, "utf8");
+      const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+      if (fm) {
+        const nameMatch = fm[1].match(/^name:\s*["']?([^"'\r\n]+?)["']?\s*$/m);
+        const candidate = nameMatch ? nameMatch[1].trim() : "";
+        if (isValidSlug(candidate)) return candidate;
+      }
+    } catch {
+      // Fall through to directory name.
+    }
+  }
+  const dirName = basename(resolve(skillDir));
+  return isValidSlug(dirName) ? dirName : null;
+}
+
+export function scrubSecretEnvVars(env = process.env) {
+  const out = {};
+  for (const [key, value] of Object.entries(env)) {
+    const upper = key.toUpperCase();
+    if (SECRET_ENV_EXACT.has(upper)) continue;
+    if (SECRET_ENV_PREFIXES.some((p) => upper.startsWith(p))) continue;
+    if (SECRET_ENV_SUFFIXES.some((s) => upper.endsWith(s))) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+export function remapSkillModePath(workdir, slug, rawTarget) {
+  if (typeof rawTarget !== "string" || !slug || !isValidSlug(slug)) return rawTarget;
+  const resolvedWorkdir = resolve(workdir);
+  // Only remap in flattened skill-mode (SKILL.md at workdir root and no skills/<slug>/ dir).
+  if (!existsSync(join(resolvedWorkdir, "SKILL.md")) || existsSync(join(resolvedWorkdir, "skills", slug))) {
+    return rawTarget;
+  }
+  const fwdPrefix = `skills/${slug}/`;
+  const backPrefix = `skills\\${slug}\\`;
+  let stripped = null;
+  if (rawTarget.startsWith(fwdPrefix)) stripped = rawTarget.slice(fwdPrefix.length);
+  else if (rawTarget.startsWith(backPrefix)) stripped = rawTarget.slice(backPrefix.length);
+  if (!stripped) return rawTarget;
+  if (!existsSync(resolve(resolvedWorkdir, rawTarget)) && existsSync(resolve(resolvedWorkdir, stripped))) {
+    return stripped;
+  }
+  return rawTarget;
+}
+
+function hasPathSeparator(p) {
+  return p.includes("/") || p.includes("\\");
+}
+
+function resolveWindowsBatchPath(exe, workdir, env) {
+  if (process.platform !== "win32") return null;
+  const lower = exe.toLowerCase();
+  if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
+    return hasPathSeparator(exe) ? resolve(workdir, exe) : exe;
+  }
+  if (lower.endsWith(".exe") || lower.endsWith(".com")) {
+    return null;
+  }
+  const exts = [".exe", ".com", ".cmd", ".bat"];
+  const findFirstInDir = (dir) => {
+    for (const ext of exts) {
+      const candidate = join(dir, exe + ext);
+      if (existsSync(candidate)) {
+        return { ext, path: candidate };
+      }
+    }
+    return null;
+  };
+  if (hasPathSeparator(exe)) {
+    const base = resolve(workdir, exe);
+    for (const ext of exts) {
+      if (existsSync(base + ext)) {
+        return ext === ".cmd" || ext === ".bat" ? base + ext : null;
+      }
+    }
+    return null;
+  }
+  const inWorkdir = findFirstInDir(resolve(workdir));
+  if (inWorkdir) {
+    return inWorkdir.ext === ".cmd" || inWorkdir.ext === ".bat" ? inWorkdir.path : null;
+  }
+  const pathEnv = env.PATH ?? env.Path ?? "";
+  for (const dir of pathEnv.split(";")) {
+    const trimmed = dir.trim();
+    if (!trimmed) continue;
+    const hit = findFirstInDir(trimmed);
+    if (hit) {
+      return hit.ext === ".cmd" || hit.ext === ".bat" ? hit.path : null;
+    }
+  }
+  return null;
+}
+
+function escapeCmdArg(arg) {
+  const s = String(arg);
+  if (/[\r\n\0]/.test(s)) {
+    throw new Error("Command argument contains forbidden control character.");
+  }
+  if (s.length > 0 && /^[A-Za-z0-9_./:=+-]+$/.test(s)) {
+    return s;
+  }
+  // Wrap in double quotes for cmd.exe /d /s /c; double internal quotes safely for batch args.
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+function buildSpawnInvocation(exe, args, workdir, env) {
+  const batchTarget = resolveWindowsBatchPath(exe, workdir, env);
+  if (!batchTarget) {
+    return { exe, args, windowsVerbatimArguments: false };
+  }
+  const comspec = env.ComSpec || env.COMSPEC || process.env.ComSpec || "cmd.exe";
+  const line = [escapeCmdArg(batchTarget), ...args.map(escapeCmdArg)].join(" ");
+  return {
+    exe: comspec,
+    args: ["/d", "/s", "/c", `"${line}"`],
+    windowsVerbatimArguments: true,
+  };
+}
 
 function findDefaults() {
   const scriptDir = dirname(fileURLToPath(import.meta.url));
@@ -25,12 +187,14 @@ function findDefaults() {
       bundleRoot: skillDir,
       evalsPath: skillEvals,
       configPath: join(skillDir, "config.default.json"),
+      slug: readSkillSlugFromDir(skillDir),
     };
   }
   return {
     bundleRoot,
     evalsPath: bundleEvals,
     configPath: join(skillDir, "config.default.json"),
+    slug: readSkillSlugFromDir(bundleRoot) ?? readSkillSlugFromDir(skillDir),
   };
 }
 
@@ -102,15 +266,17 @@ function parseCommandSpec(cmd) {
   return null;
 }
 
-export function evaluateCase(evalCase, workdir) {
+export function evaluateCase(evalCase, workdir, options = {}) {
   const id = evalCase.id ?? "unnamed";
   const kind = evalCase.kind;
   const timeoutMs = (Number(evalCase.timeout_secs) > 0 ? Number(evalCase.timeout_secs) : 30) * 1000;
+  const slug = options.slug ?? readSkillSlugFromDir(workdir);
 
   if (kind === "file_exists" || kind === "json_key_equals" || kind === "regex_absent") {
     let targetPath;
     try {
-      targetPath = resolveConfinedTarget(workdir, evalCase.target);
+      const effectiveTarget = remapSkillModePath(workdir, slug, evalCase.target);
+      targetPath = resolveConfinedTarget(workdir, effectiveTarget);
     } catch (err) {
       return { id, kind, pass: false, detail: err instanceof Error ? err.message : String(err) };
     }
@@ -124,7 +290,17 @@ export function evaluateCase(evalCase, workdir) {
       if (!existsSync(targetPath)) {
         return { id, kind, pass: false, detail: `missing: ${evalCase.target}` };
       }
-      const parsed = JSON.parse(readFileSync(targetPath, "utf8"));
+      let parsed;
+      try {
+        parsed = JSON.parse(readFileSync(targetPath, "utf8"));
+      } catch (err) {
+        return {
+          id,
+          kind,
+          pass: false,
+          detail: `invalid json: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
       const lookup = getByDotPath(parsed, evalCase.pattern);
       const pass = lookup.found && JSON.stringify(lookup.value) === JSON.stringify(evalCase.expected);
       return {
@@ -139,7 +315,17 @@ export function evaluateCase(evalCase, workdir) {
       return { id, kind, pass: false, detail: `missing: ${evalCase.target}` };
     }
     const text = readFileSync(targetPath, "utf8");
-    const re = new RegExp(String(evalCase.pattern ?? ""), "m");
+    let re;
+    try {
+      re = new RegExp(String(evalCase.pattern ?? ""), "m");
+    } catch (err) {
+      return {
+        id,
+        kind,
+        pass: false,
+        detail: `invalid regex: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
     const matched = re.test(text);
     return { id, kind, pass: !matched, detail: matched ? `forbidden pattern matched: ${evalCase.pattern}` : "absent" };
   }
@@ -149,12 +335,37 @@ export function evaluateCase(evalCase, workdir) {
     if (!spec) {
       return { id, kind, pass: false, detail: "invalid or empty cmd" };
     }
-    const res = spawnSync(spec.exe, spec.args, {
+    const remappedArgs = [];
+    for (const arg of spec.args) {
+      if (typeof arg === "string" && !arg.startsWith("-")) {
+        const remapped = remapSkillModePath(workdir, slug, arg);
+        if (remapped !== arg) {
+          try {
+            resolveConfinedTarget(workdir, remapped);
+          } catch (err) {
+            return { id, kind, pass: false, detail: err instanceof Error ? err.message : String(err) };
+          }
+        }
+        remappedArgs.push(remapped);
+      } else {
+        remappedArgs.push(arg);
+      }
+    }
+    const cleanEnv = scrubSecretEnvVars(process.env);
+    let invocation;
+    try {
+      invocation = buildSpawnInvocation(spec.exe, remappedArgs, workdir, cleanEnv);
+    } catch (err) {
+      return { id, kind, pass: false, detail: err instanceof Error ? err.message : String(err) };
+    }
+    const res = spawnSync(invocation.exe, invocation.args, {
       cwd: workdir,
+      env: cleanEnv,
       encoding: "utf8",
       timeout: timeoutMs,
       shell: false,
       windowsHide: true,
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
     });
     const pass = !res.error && res.status === 0;
     return {
@@ -168,7 +379,7 @@ export function evaluateCase(evalCase, workdir) {
   return { id, kind, pass: false, detail: `unsupported assertion kind: ${kind}` };
 }
 
-export function runFloorVerification({ workdir, evalsPath, configPath }) {
+export function runFloorVerification({ workdir, evalsPath, configPath, slug }) {
   const effectiveWorkdir = resolve(workdir);
   if (!existsSync(evalsPath)) {
     throw new Error(`evals file not found: ${evalsPath}`);
@@ -188,7 +399,8 @@ export function runFloorVerification({ workdir, evalsPath, configPath }) {
     }
   }
 
-  const results = cases.map((c) => evaluateCase(c, effectiveWorkdir));
+  const effectiveSlug = slug ?? readSkillSlugFromDir(effectiveWorkdir);
+  const results = cases.map((c) => evaluateCase(c, effectiveWorkdir, { slug: effectiveSlug }));
   const passed = results.filter((r) => r.pass).length;
   const total = results.length;
   return {
@@ -229,6 +441,7 @@ if (isMain) {
       workdir: opts.workdir ?? defaults.bundleRoot,
       evalsPath: opts.evals ?? defaults.evalsPath,
       configPath: opts.config ?? defaults.configPath,
+      slug: defaults.slug,
     });
     if (opts.json) {
       process.stdout.write(JSON.stringify(summary, null, 2) + "\n");

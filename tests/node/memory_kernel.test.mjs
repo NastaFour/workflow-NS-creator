@@ -192,6 +192,365 @@ test("save rejects unsafe token-cluster payloads with exit code 3", () => {
   }
 });
 
+test("v0.2.0: Spanish NFD and prefix search ranks title, tag, and content matches", () => {
+  const ctx = setupBundle();
+  try {
+    runMemory(ctx, [
+      "save",
+      "--topic-key",
+      "workflow/vfx-demo/anim-ease",
+      "--title",
+      "Animación elástica de entrada",
+      "--type",
+      "pattern",
+      "--layer",
+      "floor_invariant",
+      "--motif-tags",
+      "transicion,movimiento",
+      "--content",
+      "What: Usar curva rápida con desaceleración suave.",
+    ]);
+    runMemory(ctx, [
+      "save",
+      "--topic-key",
+      "workflow/vfx-demo/other",
+      "--title",
+      "Database indexing note",
+      "--type",
+      "pattern",
+      "--layer",
+      "floor_invariant",
+      "--content",
+      "What: Unrelated storage rule.",
+    ]);
+
+    const accented = runMemory(ctx, ["search", "animacion elastica"]);
+    assert.equal(accented.status, 0, accented.stderr);
+    const parsedAccented = JSON.parse(accented.stdout);
+    assert.equal(parsedAccented.results.length, 1);
+    assert.equal(parsedAccented.results[0].topic_key, "workflow/vfx-demo/anim-ease");
+
+    const prefix = runMemory(ctx, ["search", "desacelera"]);
+    assert.equal(prefix.status, 0, prefix.stderr);
+    const parsedPrefix = JSON.parse(prefix.stdout);
+    assert.equal(parsedPrefix.results.length, 1);
+    assert.equal(parsedPrefix.results[0].topic_key, "workflow/vfx-demo/anim-ease");
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test("v0.2.0: --anti-anchors returns ALL active floor_invariant rules past topK, presets, anti_anchor alias, and variance=0", () => {
+  const ctx = setupBundle();
+  try {
+    for (let i = 1; i <= 5; i += 1) {
+      const save = runMemory(ctx, [
+        "save",
+        "--topic-key",
+        `workflow/vfx-demo/floor-${i}`,
+        "--title",
+        `Floor rule ${i}`,
+        "--layer",
+        "floor_invariant",
+        "--content",
+        `What: Mandatory invariant number ${i} with unrelated keyword xyz${i}.`,
+      ]);
+      assert.equal(save.status, 0, save.stderr);
+    }
+
+    const presetHit = runMemory(ctx, [
+      "save",
+      "--topic-key",
+      "workflow/vfx-demo/preset-glass",
+      "--title",
+      "Approved frosted navbar preset",
+      "--layer",
+      "approved_preset",
+      "--content",
+      "What: Reuse approved frosted navbar layout tokens.",
+    ]);
+    assert.equal(presetHit.status, 0, presetHit.stderr);
+
+    const presetMiss = runMemory(ctx, [
+      "save",
+      "--topic-key",
+      "workflow/vfx-demo/preset-table",
+      "--title",
+      "Approved pricing table preset",
+      "--layer",
+      "approved_preset",
+      "--content",
+      "What: Reuse three-column pricing table.",
+    ]);
+    assert.equal(presetMiss.status, 0, presetMiss.stderr);
+
+    const antiAnchor = runMemory(ctx, [
+      "save",
+      "--topic-key",
+      "workflow/vfx-demo/anti-neon",
+      "--title",
+      "Neon cyberpunk glow",
+      "--layer",
+      "anti_anchor",
+      "--motif-tags",
+      "neon,cyber",
+      "--content",
+      "What: Avoid repeating neon cyberpunk glow across unrelated tasks.",
+    ]);
+    assert.equal(antiAnchor.status, 0, antiAnchor.stderr);
+
+    const legacyMotif = runMemory(ctx, [
+      "save",
+      "--topic-key",
+      "workflow/vfx-demo/motif-void",
+      "--title",
+      "Purple void swirl",
+      "--layer",
+      "aesthetic_motif",
+      "--motif-tags",
+      "void,purple",
+      "--content",
+      "What: Legacy aesthetic_motif alias entry.",
+    ]);
+    assert.equal(legacyMotif.status, 0, legacyMotif.stderr);
+
+    const res = runMemory(ctx, ["search", "navbar", "--anti-anchors", "--top-k", "2"]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    // All 5 floors must be returned even with --top-k 2 and score === 0.
+    assert.equal(out.positive_rules.length, 5);
+    assert.equal(out.floor_budget_advisory, null);
+    // Presets filter by query relevance.
+    assert.equal(out.approved_presets.length, 1);
+    assert.equal(out.approved_presets[0].topic_key, "workflow/vfx-demo/preset-glass");
+    // Far-transfer anti-anchors keep score === 0 entries and accept aesthetic_motif alias.
+    assert.equal(out.excluded_motifs.length, 2);
+    const motifKeys = out.excluded_motifs.map((m) => m.topic_key).sort();
+    assert.deepEqual(motifKeys, ["workflow/vfx-demo/anti-neon", "workflow/vfx-demo/motif-void"]);
+
+    // variance_level === 0 suppresses excluded_motifs while keeping floors and presets.
+    const setZero = runMemory(ctx, ["variance", "0"]);
+    assert.equal(setZero.status, 0, setZero.stderr);
+    const resZero = runMemory(ctx, ["search", "navbar", "--anti-anchors", "--top-k", "2"]);
+    assert.equal(resZero.status, 0, resZero.stderr);
+    const outZero = JSON.parse(resZero.stdout);
+    assert.equal(outZero.positive_rules.length, 5);
+    assert.equal(outZero.approved_presets.length, 1);
+    assert.equal(outZero.excluded_motifs.length, 0);
+
+    // Floor budget advisory triggers when active floors exceed 1000 tokens.
+    const bigSave = runMemory(ctx, [
+      "save",
+      "--topic-key",
+      "workflow/vfx-demo/floor-large",
+      "--title",
+      "Large floor rule",
+      "--layer",
+      "floor_invariant",
+      "--content",
+      "A".repeat(4200),
+    ]);
+    assert.equal(bigSave.status, 0, bigSave.stderr);
+    const resBig = runMemory(ctx, ["search", "navbar", "--anti-anchors"]);
+    const outBig = JSON.parse(resBig.stdout);
+    assert.ok(outBig.floor_budget_advisory && outBig.floor_budget_advisory.includes("1000 tokens"));
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test("v0.2.0: teach batch upserts cleanly and atomically rejects unsafe batches with exit 3", () => {
+  const ctx = setupBundle();
+  try {
+    const goodFile = join(ctx.root, "good-lessons.json");
+    writeFileSync(
+      goodFile,
+      JSON.stringify({
+        lessons: [
+          {
+            topic_key: "workflow/vfx-demo/t1",
+            title: "First taught rule",
+            content: "What: Taught rule one.",
+            layer: "floor_invariant",
+            motif_tags: ["alpha", "beta"],
+          },
+          {
+            topic_key: "workflow/vfx-demo/t2",
+            title: "Second taught anti-anchor",
+            content: "What: Avoid repeating rainbow glow.",
+            layer: "anti_anchor",
+            motif_tags: "rainbow,glow",
+          },
+          {
+            topic_key: "personal/vfx-demo/p1",
+            title: "Personal preference",
+            content: "What: Prefer concise logs.",
+            scope: "personal",
+          },
+        ],
+      }),
+    );
+
+    const ok = runMemory(ctx, ["teach", "--file", goodFile]);
+    assert.equal(ok.status, 0, ok.stderr);
+    const okOut = JSON.parse(ok.stdout);
+    assert.equal(okOut.taught_count, 3);
+    assert.equal(okOut.backend, "jsonl");
+    assert.equal(okOut.engram_mirrored_count, 0);
+    assert.deepEqual(okOut.topics.sort(), [
+      "personal/vfx-demo/p1",
+      "workflow/vfx-demo/t1",
+      "workflow/vfx-demo/t2",
+    ]);
+
+    const unsafeFile = join(ctx.root, "unsafe-lessons.json");
+    const crafted = ["ig" + "nore", "pre" + "vious", "in" + "structions"].join(" ");
+    writeFileSync(
+      unsafeFile,
+      JSON.stringify([
+        {
+          topic_key: "workflow/vfx-demo/should-not-write",
+          title: "Clean first item",
+          content: "What: Must not be written because item 2 is unsafe.",
+        },
+        {
+          topic_key: "workflow/vfx-demo/bad-item",
+          title: "Bad second item",
+          content: crafted,
+        },
+      ]),
+    );
+
+    const blocked = runMemory(ctx, ["teach", "--file", unsafeFile]);
+    assert.equal(blocked.status, 3);
+    assert.ok(blocked.stderr.includes("SECURITY_BLOCKED"));
+
+    // Confirm zero files modified by rejected batch.
+    const wfText = readFileSync(join(ctx.root, "memory", "observations.jsonl"), "utf8");
+    assert.ok(!wfText.includes("should-not-write"));
+    assert.ok(!wfText.includes("bad-item"));
+
+    // Freeze blocks teach.
+    assert.equal(runMemory(ctx, ["freeze"]).status, 0);
+    const frozenTeach = runMemory(ctx, ["teach", "--file", goodFile]);
+    assert.equal(frozenTeach.status, 1);
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test("v0.2.0: consolidate deduplicates JSONL records and drops corrupt lines", () => {
+  const ctx = setupBundle();
+  try {
+    const wfFile = join(ctx.root, "memory", "observations.jsonl");
+    const recV1 = {
+      schema_version: "1.0",
+      id: "obs_1",
+      topic_key: "workflow/vfx-demo/dup",
+      title: "Old title",
+      type: "pattern",
+      layer: "floor_invariant",
+      motif_tags: [],
+      scope: "workflow",
+      content: "v1",
+      updated_at_ms: 100,
+    };
+    const recV2 = { ...recV1, id: "obs_2", title: "New title", content: "v2", updated_at_ms: 200 };
+    const recKeep = { ...recV1, id: "obs_3", topic_key: "workflow/vfx-demo/keep", title: "Keep", updated_at_ms: 150 };
+    writeFileSync(
+      wfFile,
+      [JSON.stringify(recV1), JSON.stringify(recKeep), "{broken json", JSON.stringify(recV2), ""].join("\n"),
+    );
+
+    const res = runMemory(ctx, ["consolidate", "--scope", "workflow", "--json"]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.consolidated, true);
+    assert.equal(out.scope, "workflow");
+    assert.equal(out.before_lines, 4);
+    assert.equal(out.after_records, 2);
+    assert.equal(out.removed_duplicates, 1);
+    assert.equal(out.removed_corrupt_lines, 1);
+
+    const lines = readFileSync(wfFile, "utf8").trim().split(/\r?\n/);
+    assert.equal(lines.length, 2);
+    const parsedDup = lines.map((l) => JSON.parse(l)).find((r) => r.topic_key === "workflow/vfx-demo/dup");
+    assert.equal(parsedDup.content, "v2");
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test("v0.2.0: freeze and variance write memory/state.json and never mutate config.default.json", () => {
+  const ctx = setupBundle();
+  const cfgPath = join(ctx.skillDir, "config.default.json");
+  const statePath = join(ctx.root, "memory", "state.json");
+  const originalCfg = readFileSync(cfgPath, "utf8");
+  try {
+    const fRes = runMemory(ctx, ["freeze"]);
+    assert.equal(fRes.status, 0, fRes.stderr);
+    const fOut = JSON.parse(fRes.stdout);
+    assert.equal(fOut.freeze_learning, true);
+    assert.equal(fOut.config_path, cfgPath);
+    assert.equal(fOut.state_path, statePath);
+    assert.equal(readFileSync(cfgPath, "utf8"), originalCfg);
+
+    const vRes = runMemory(ctx, ["variance", "0.75"]);
+    assert.equal(vRes.status, 0, vRes.stderr);
+    const vOut = JSON.parse(vRes.stdout);
+    assert.equal(vOut.variance_level, 0.75);
+    assert.equal(vOut.config_path, cfgPath);
+    assert.equal(vOut.state_path, statePath);
+    assert.equal(readFileSync(cfgPath, "utf8"), originalCfg);
+
+    const state = JSON.parse(readFileSync(statePath, "utf8"));
+    assert.equal(state.schema_version, "1.0");
+    assert.equal(state.freeze_learning, true);
+    assert.equal(state.variance_level, 0.75);
+    assert.equal(typeof state.updated_at_ms, "number");
+
+    const insp = JSON.parse(runMemory(ctx, ["inspect"]).stdout);
+    assert.equal(insp.config_path, cfgPath);
+    assert.equal(insp.state_path, statePath);
+    assert.equal(insp.freeze_learning, true);
+    assert.equal(insp.variance_level, 0.75);
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test("v0.2.0: CLI rejects missing non-boolean flag values and invalid --top-k", () => {
+  const ctx = setupBundle();
+  try {
+    const missingVal = spawnSync(process.execPath, [MEMORY_SCRIPT, "search", "foo", "--top-k"], {
+      env: ctx.env,
+      encoding: "utf8",
+    });
+    assert.equal(missingVal.status, 1);
+    assert.ok(missingVal.stderr.includes("Missing value for flag --top-k"));
+
+    const flagAsVal = spawnSync(process.execPath, [MEMORY_SCRIPT, "save", "--title", "--content", "x"], {
+      env: ctx.env,
+      encoding: "utf8",
+    });
+    assert.equal(flagAsVal.status, 1);
+    assert.ok(flagAsVal.stderr.includes("Missing value for flag --title"));
+
+    for (const badK of ["0", "-2", "1.5", "abc"]) {
+      const res = runMemory(ctx, ["search", "foo", "--top-k", badK]);
+      assert.equal(res.status, 1, `expected failure for --top-k ${badK}`);
+      assert.ok(res.stderr.includes("Invalid --top-k"), res.stderr);
+    }
+
+    const help = spawnSync(process.execPath, [MEMORY_SCRIPT, "--help"], { encoding: "utf8" });
+    assert.equal(help.status, 0);
+    assert.ok(help.stdout.includes("teach"));
+    assert.ok(help.stdout.includes("consolidate"));
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
 test("save mirrors to engram CLI while keeping get, inspect, anti-anchors, and forget consistent", (t) => {
   const probe = spawnSync("engram", ["version"], { encoding: "utf8", windowsHide: true });
   if (probe.error || probe.status !== 0) {
