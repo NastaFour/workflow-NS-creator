@@ -126,6 +126,43 @@ fn read_regular_file_utf8(path: &Path) -> Result<Option<String>, std::io::Error>
     fs::read_to_string(path).map(Some)
 }
 
+fn read_confined_regular_file_utf8(
+    bundle_dir: &Path,
+    rel: &str,
+) -> Result<Option<String>, std::io::Error> {
+    if !is_safe_relative_path(rel) {
+        return Ok(None);
+    }
+    let mut cur = bundle_dir.to_path_buf();
+    let segments: Vec<&str> = rel
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    if segments.is_empty() {
+        return Ok(None);
+    }
+    for (idx, seg) in segments.iter().enumerate() {
+        cur.push(seg);
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if meta.file_type().is_symlink() {
+            return Ok(None);
+        }
+        let is_last = idx + 1 == segments.len();
+        if is_last {
+            if !meta.file_type().is_file() {
+                return Ok(None);
+            }
+        } else if !meta.file_type().is_dir() {
+            return Ok(None);
+        }
+    }
+    fs::read_to_string(&cur).map(Some)
+}
+
 fn current_utc_rfc3339() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
@@ -1416,7 +1453,7 @@ pub fn export_bundle_from(
             .unwrap_or(false);
         if mem_dir_ok {
             let prev_obs = prev_mem_dir.join("observations.jsonl");
-            if let Ok(Some(content)) = read_regular_file_utf8(&prev_obs) {
+            if let Some(content) = read_regular_file_utf8(&prev_obs)? {
                 obs_content = content;
             }
             let prev_state = prev_mem_dir.join("state.json");
@@ -1708,8 +1745,7 @@ pub fn audit_bundle(
             .map(str::to_string),
     ));
     for rel in [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"] {
-        let p = bundle_dir.join(rel);
-        let ver = read_regular_file_utf8(&p)
+        let ver = read_confined_regular_file_utf8(bundle_dir, rel)
             .ok()
             .flatten()
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
@@ -1721,8 +1757,9 @@ pub fn audit_bundle(
         versions.push((rel, ver));
     }
     let skill_md_rel = format!("skills/{slug}/SKILL.md");
-    let skill_md_path = bundle_dir.join(&skill_md_rel);
-    let skill_md_text = read_regular_file_utf8(&skill_md_path).ok().flatten();
+    let skill_md_text = read_confined_regular_file_utf8(bundle_dir, &skill_md_rel)
+        .ok()
+        .flatten();
     let skill_ver = skill_md_text
         .as_deref()
         .and_then(extract_skill_metadata_version);
@@ -1787,8 +1824,7 @@ pub fn audit_bundle(
     }
 
     // Check 4a: Memory JSONL health.
-    let obs_path = bundle_dir.join("memory/observations.jsonl");
-    if let Some(raw) = read_regular_file_utf8(&obs_path)? {
+    if let Some(raw) = read_confined_regular_file_utf8(bundle_dir, "memory/observations.jsonl")? {
         let mut corrupt_lines = 0usize;
         let mut seen_topics = BTreeSet::new();
         let mut dup_topics = 0usize;
@@ -1836,8 +1872,7 @@ pub fn audit_bundle(
     }
 
     // Check 4b: Dual-mode evals/evals.json target confinement & existence check.
-    let evals_path = bundle_dir.join("evals/evals.json");
-    if let Some(raw) = read_regular_file_utf8(&evals_path)? {
+    if let Some(raw) = read_confined_regular_file_utf8(bundle_dir, "evals/evals.json")? {
         match serde_json::from_str::<EvalsSpec>(&raw) {
             Err(err) => {
                 findings.push(AuditFinding {
@@ -1852,7 +1887,6 @@ pub fn audit_bundle(
                 let skill_root = bundle_dir.join("skills").join(&slug);
                 let canon_skill_root = fs::canonicalize(&skill_root).ok();
                 let skill_prefix_fwd = format!("skills/{slug}/");
-                let skill_prefix_bwd = format!("skills\\{slug}\\");
 
                 for case in &evals_spec.cases {
                     let Some(raw_target) = case.target.as_deref() else {
@@ -1890,9 +1924,11 @@ pub fn audit_bundle(
                             ),
                         });
                     }
-                    let stripped_opt = target
-                        .strip_prefix(&skill_prefix_fwd)
-                        .or_else(|| target.strip_prefix(&skill_prefix_bwd));
+                    let mut normalized_target = target.replace('\\', "/");
+                    while let Some(rest) = normalized_target.strip_prefix("./") {
+                        normalized_target = rest.to_string();
+                    }
+                    let stripped_opt = normalized_target.strip_prefix(&skill_prefix_fwd);
                     if let (Some(stripped), Some(ref canon_skill)) =
                         (stripped_opt, &canon_skill_root)
                     {

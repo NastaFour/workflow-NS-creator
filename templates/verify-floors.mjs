@@ -162,14 +162,17 @@ function resolveWindowsBatchPath(exe, workdir, env) {
     .filter(Boolean);
 
   if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
-    if (hasPathSeparator(exe)) {
+    if (hasPathSeparator(exe) || exe.includes(":")) {
+      if (exe.includes(":") && !isAbsolute(exe)) {
+        throw new Error(`drive-relative batch target rejected: ${exe}`);
+      }
       return resolve(workdir, exe);
     }
     for (const dir of pathDirs) {
       const candidate = join(dir, exe);
       if (isRegularFile(candidate)) return candidate;
     }
-    return exe;
+    throw new Error(`bare batch command not found on PATH: ${exe}`);
   }
   if (lower.endsWith(".exe") || lower.endsWith(".com")) {
     return null;
@@ -383,12 +386,15 @@ export function evaluateCase(evalCase, workdir, options = {}) {
     if (!spec) {
       return { id, kind, pass: false, detail: "invalid or empty cmd" };
     }
-    const remappedExe = remapSkillModePath(workdir, slug, spec.exe);
+    let remappedExe = remapSkillModePath(workdir, slug, spec.exe);
     if (remappedExe !== spec.exe) {
       try {
         resolveConfinedTarget(workdir, remappedExe);
       } catch (err) {
         return { id, kind, pass: false, detail: err instanceof Error ? err.message : String(err) };
+      }
+      if (!hasPathSeparator(remappedExe)) {
+        remappedExe = `./${remappedExe}`;
       }
     }
     const remappedArgs = [];
@@ -408,6 +414,9 @@ export function evaluateCase(evalCase, workdir, options = {}) {
       }
     }
     const cleanEnv = scrubSecretEnvVars(process.env);
+    if (process.platform === "win32") {
+      cleanEnv.NoDefaultCurrentDirectoryInExePath = "1";
+    }
     let invocation;
     try {
       invocation = buildSpawnInvocation(remappedExe, remappedArgs, workdir, cleanEnv);

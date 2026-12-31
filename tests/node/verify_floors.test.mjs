@@ -433,6 +433,21 @@ test("JDR1-B01: cmd.exe metacharacters rejected, expanded secret scrubbing, BOM 
         workdir,
       );
       assert.equal(remappedExeRes.pass, true, remappedExeRes.detail);
+
+      // Bare .cmd sitting only in workdir (not on PATH) fails closed.
+      writeFileSync(join(workdir, "local_only.cmd"), "@echo off\r\nexit /b 0\r\n");
+      const savedPath = process.env.PATH;
+      process.env.PATH = "";
+      try {
+        const bareMissing = evaluateCase(
+          { id: "bare-cmd-missing", kind: "command_exit_zero", cmd: ["local_only.cmd"] },
+          workdir,
+        );
+        assert.equal(bareMissing.pass, false);
+        assert.ok(bareMissing.detail.includes("not found on PATH"), bareMissing.detail);
+      } finally {
+        process.env.PATH = savedPath;
+      }
     }
   } finally {
     rmSync(base, { recursive: true, force: true });

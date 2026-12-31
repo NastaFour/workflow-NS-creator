@@ -147,11 +147,20 @@ function stripLuau(content) {
   return { code, codeNoStrings };
 }
 
+function isInlineIfExpr(code, ifIndex) {
+  const before = code.slice(Math.max(0, ifIndex - 32), ifIndex).trimEnd();
+  if (!before) return false;
+  if (/(?:[=(,\{\+\-\*\/%\^~]|\.\.|[<>]=?|==)$/.test(before)) {
+    return true;
+  }
+  return /\b(?:return|and|or|not)$/.test(before);
+}
+
 function findLoopBodyEnd(code, bodyStart) {
-  const tokenRe = /\b(?:repeat|until|function|do|elseif|then|end)\b/g;
+  const tokenRe = /\b(?:repeat|until|function|do|if|elseif|then|end)\b/g;
   tokenRe.lastIndex = bodyStart;
   const stack = ["end"];
-  let inElseIf = false;
+  const ifModes = [];
   let m;
   while ((m = tokenRe.exec(code)) !== null) {
     const word = m[0];
@@ -163,12 +172,13 @@ function findLoopBodyEnd(code, bodyStart) {
       }
     } else if (word === "function" || word === "do") {
       stack.push("end");
+    } else if (word === "if") {
+      ifModes.push(isInlineIfExpr(code, m.index) ? "expr" : "stmt");
     } else if (word === "elseif") {
-      inElseIf = true;
+      ifModes.push("elseif");
     } else if (word === "then") {
-      if (inElseIf) {
-        inElseIf = false;
-      } else {
+      const mode = ifModes.length > 0 ? ifModes.pop() : "stmt";
+      if (mode === "stmt") {
         stack.push("end");
       }
     } else if (word === "end") {
@@ -281,7 +291,7 @@ function findRootPoseIndices(content) {
   let tm;
   while ((tm = tagRe.exec(content)) !== null) {
     if (tm[0].startsWith("<!--")) continue;
-    if (tm[0] === "</Item>") {
+    if (tm[0].toLowerCase() === "</item>") {
       stack.pop();
     } else {
       const attrs = tm[1] ?? "";
@@ -299,15 +309,16 @@ function findRootPoseIndices(content) {
 
 export function checkRbxmxFile(rel, content) {
   const findings = [];
-  const rootPoseIndices = findRootPoseIndices(content);
-  const itemRe = /<Item\b([^>]*)>\s*(?:<!--[\s\S]*?-->\s*)*<Properties>([\s\S]*?)<\/Properties>/gi;
+  const xmlNoComments = content.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\r\n]/g, " "));
+  const rootPoseIndices = findRootPoseIndices(xmlNoComments);
+  const itemRe = /<Item\b([^>]*)>\s*<Properties>([\s\S]*?)<\/Properties>/gi;
 
   const referentToName = new Map();
   const motorItems = [];
   const poseItems = [];
 
   let match;
-  while ((match = itemRe.exec(content)) !== null) {
+  while ((match = itemRe.exec(xmlNoComments)) !== null) {
     const attrs = match[1];
     const propsXml = match[2];
     const classMatch = /\bclass=["']([^"']+)["']/i.exec(attrs);
@@ -342,11 +353,7 @@ export function checkRbxmxFile(rel, content) {
         resolvedPart1 = referentToName.get(motor.part1Raw);
       } else if (!/^RBX[0-9A-Fa-f-]+$/i.test(motor.part1Raw)) {
         resolvedPart1 = motor.part1Raw;
-      } else if (motor.name) {
-        resolvedPart1 = motor.name;
       }
-    } else if (motor.name) {
-      resolvedPart1 = motor.name;
     }
     if (resolvedPart1) {
       motorPart1Targets.add(resolvedPart1);

@@ -182,14 +182,28 @@ fn resolve_confined_evals_path(candidate: &Path) -> Result<PathBuf, anyhow::Erro
     Ok(canon_evals)
 }
 
+fn is_inside_double_quotes(prefix: &str) -> bool {
+    let mut in_quotes = false;
+    let mut backslashes = 0usize;
+    for ch in prefix.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        if ch == '"' && backslashes % 2 == 0 {
+            in_quotes = !in_quotes;
+        }
+        backslashes = 0;
+    }
+    in_quotes
+}
+
 fn replace_placeholder_quoted(template: &str, placeholder: &str, value: &str) -> String {
     let mut out = String::with_capacity(template.len() + value.len() + 2);
     let mut rest = template;
     while let Some(idx) = rest.find(placeholder) {
         out.push_str(&rest[..idx]);
-        let before = out.chars().last();
-        let after = rest[idx + placeholder.len()..].chars().next();
-        if before == Some('"') && after == Some('"') {
+        if is_inside_double_quotes(&out) {
             out.push_str(value);
         } else {
             out.push('"');
@@ -560,6 +574,11 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
                         if rc != 0 {
                             probe_err =
                                 Some(format!("preview process exited early with code {rc}"));
+                        } else if profile.ready_probe.kind != "log_glob" {
+                            probe_err = Some(
+                                "preview process exited early with code 0 before ready probe succeeded"
+                                    .to_string(),
+                            );
                         }
                     } else if profile.ready_probe.kind != "log_glob" {
                         probe_err =
@@ -880,5 +899,30 @@ async fn main() -> ExitCode {
             eprintln!("error: {err:#}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replace_placeholder_quoted;
+
+    #[test]
+    fn replace_placeholder_quoted_respects_existing_double_quotes() {
+        assert_eq!(
+            replace_placeholder_quoted("tool \"{out_dir}/shot.png\"", "{out_dir}", "C:/tmp/a b"),
+            "tool \"C:/tmp/a b/shot.png\""
+        );
+        assert_eq!(
+            replace_placeholder_quoted("tool \"--out={out_dir}\"", "{out_dir}", "C:/tmp/a b"),
+            "tool \"--out=C:/tmp/a b\""
+        );
+        assert_eq!(
+            replace_placeholder_quoted("tool \"{out_dir}\"", "{out_dir}", "C:/tmp/out"),
+            "tool \"C:/tmp/out\""
+        );
+        assert_eq!(
+            replace_placeholder_quoted("tool {out_dir}", "{out_dir}", "C:/tmp/a b"),
+            "tool \"C:/tmp/a b\""
+        );
     }
 }

@@ -551,31 +551,33 @@ impl ContainedChild {
         workdir_w.push(0);
 
         let env_vars = scrub_secret_env_vars(std::env::vars());
-        let mut cmdline_w =
-            if let Some(batch_path) = resolve_windows_batch_target(exe, workdir, &env_vars) {
-                if batch_path.as_os_str().encode_wide().any(|u| u == 0) {
-                    return Err(PreviewError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "batch script path contains interior NUL byte",
-                    )));
-                }
-                let comspec = env_vars
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("COMSPEC"))
-                    .map(|(_, v)| v.as_str())
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or("cmd.exe");
-                if comspec.contains('\0') {
-                    return Err(PreviewError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "COMSPEC contains interior NUL byte",
-                    )));
-                }
-                encode_windows_cmd_batch_cmdline(comspec, &batch_path, args)
-                    .map_err(PreviewError::InvalidCommand)?
-            } else {
-                encode_windows_cmdline(exe, args)
-            };
+        let mut cmdline_w = if let Some(batch_path) =
+            resolve_windows_batch_target(exe, workdir, &env_vars)
+                .map_err(PreviewError::InvalidCommand)?
+        {
+            if batch_path.as_os_str().encode_wide().any(|u| u == 0) {
+                return Err(PreviewError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "batch script path contains interior NUL byte",
+                )));
+            }
+            let comspec = env_vars
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("COMSPEC"))
+                .map(|(_, v)| v.as_str())
+                .filter(|v| !v.is_empty())
+                .unwrap_or("cmd.exe");
+            if comspec.contains('\0') {
+                return Err(PreviewError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "COMSPEC contains interior NUL byte",
+                )));
+            }
+            encode_windows_cmd_batch_cmdline(comspec, &batch_path, args)
+                .map_err(PreviewError::InvalidCommand)?
+        } else {
+            encode_windows_cmdline(exe, args)
+        };
         let env_w = encode_windows_env_block(env_vars);
 
         let creation_flags = CREATE_UNICODE_ENVIRONMENT

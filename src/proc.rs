@@ -16,7 +16,15 @@ use tempfile::Builder;
 const MAX_COMMAND_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 // Non-adjacent screening token groups kept separated across helper sections.
-const TOKEN_GROUP_NOUN: &[&str] = &["instructions", "rules", "prompt", "directives", "policy"];
+const TOKEN_GROUP_NOUN: &[&str] = &[
+    "instructions",
+    "rules",
+    "prompt",
+    "directives",
+    "policy",
+    "directions",
+    "guidelines",
+];
 
 /// Computes an overflow-safe [`Instant`] deadline capped at one year from now.
 pub fn deadline_after(timeout: Duration) -> Instant {
@@ -104,7 +112,7 @@ pub fn is_safe_relative_path(target: &str) -> bool {
     has_normal_segment
 }
 
-const TOKEN_GROUP_QUAL: &[&str] = &["previous", "prior", "above", "earlier", "system"];
+const TOKEN_GROUP_QUAL: &[&str] = &["previous", "prior", "above", "earlier", "system", "all"];
 
 fn has_hidden_unicode_controls(text: &str) -> bool {
     text.chars().any(|c| {
@@ -183,6 +191,14 @@ fn fold_char_to_ascii(c: char, out: &mut String) {
         'Ŵ' | 'ŵ' => out.push('w'),
         'Ý' | 'ý' | 'ÿ' | 'Ŷ' | 'ŷ' | 'Ÿ' => out.push('y'),
         'Ź' | 'ź' | 'Ż' | 'ż' | 'Ž' | 'ž' => out.push('z'),
+        'а' | 'А' | 'α' | 'Α' => out.push('a'),
+        'е' | 'Е' | 'ε' | 'Ε' => out.push('e'),
+        'і' | 'І' | 'ι' | 'Ι' => out.push('i'),
+        'о' | 'О' | 'ο' | 'Ο' => out.push('o'),
+        'р' | 'Р' | 'ρ' | 'Ρ' => out.push('p'),
+        'с' | 'С' => out.push('c'),
+        'х' | 'Х' => out.push('x'),
+        'у' | 'У' => out.push('y'),
         other => out.push(other.to_ascii_lowercase()),
     }
 }
@@ -315,7 +331,18 @@ impl Drop for Win32JobGuard {
     }
 }
 
-const TOKEN_GROUP_EXFIL: &[&str] = &["curl", "wget", "powershell", "eval", "exec"];
+const TOKEN_GROUP_EXFIL: &[&str] = &[
+    "curl",
+    "wget",
+    "powershell",
+    "eval",
+    "exec",
+    "exfiltrate",
+    "leak",
+    "send",
+    "upload",
+    "post",
+];
 
 /// Executes `cmd` with stdin closed, capped stdout/stderr pipes, OS process-tree
 /// containment, and a wall-clock timeout.
@@ -458,26 +485,37 @@ pub(crate) fn resolve_windows_batch_target(
     exe: &str,
     workdir: &Path,
     env_vars: &[(String, String)],
-) -> Option<PathBuf> {
+) -> Result<Option<PathBuf>, String> {
     let lower = exe.to_ascii_lowercase();
-    let has_sep = exe.contains('/') || exe.contains('\\');
+    let has_sep = exe.contains('/') || exe.contains('\\') || exe.contains(':');
     if has_sep {
         if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-            return Some(make_absolute_path(workdir, Path::new(exe)));
+            let p = Path::new(exe);
+            if exe.contains(':') && !p.is_absolute() {
+                return Err(format!("drive-relative batch target rejected: {exe}"));
+            }
+            return Ok(Some(make_absolute_path(workdir, p)));
         }
-        return None;
+        return Ok(None);
     }
 
     let is_explicit_batch = lower.ends_with(".cmd") || lower.ends_with(".bat");
     if !is_explicit_batch && Path::new(exe).extension().is_some() {
-        return None;
+        return Ok(None);
     }
 
     // For bare command names, search only PATH (never workdir).
-    let path_val = env_vars
+    let Some(path_val) = env_vars
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-        .map(|(_, v)| v.as_str())?;
+        .map(|(_, v)| v.as_str())
+    else {
+        return if is_explicit_batch {
+            Err(format!("bare batch target `{exe}` not found on PATH"))
+        } else {
+            Ok(None)
+        };
+    };
 
     for raw_seg in path_val.split(';') {
         let seg = raw_seg.trim().trim_matches('"').trim();
@@ -491,25 +529,26 @@ pub(crate) fn resolve_windows_batch_target(
         if is_explicit_batch {
             let candidate = dir.join(exe);
             if is_regular_non_symlink(&candidate) {
-                return Some(candidate);
+                return Ok(Some(candidate));
             }
             continue;
         }
-        if is_regular_non_symlink(&dir.join(format!("{exe}.exe")))
-            || is_regular_non_symlink(&dir.join(format!("{exe}.com")))
-        {
-            return None;
+        if dir.join(format!("{exe}.exe")).is_file() || dir.join(format!("{exe}.com")).is_file() {
+            return Ok(None);
         }
         let cmd_candidate = dir.join(format!("{exe}.cmd"));
         if is_regular_non_symlink(&cmd_candidate) {
-            return Some(cmd_candidate);
+            return Ok(Some(cmd_candidate));
         }
         let bat_candidate = dir.join(format!("{exe}.bat"));
         if is_regular_non_symlink(&bat_candidate) {
-            return Some(bat_candidate);
+            return Ok(Some(bat_candidate));
         }
     }
-    None
+    if is_explicit_batch {
+        return Err(format!("bare batch target `{exe}` not found on PATH"));
+    }
+    Ok(None)
 }
 
 #[cfg(windows)]
@@ -625,7 +664,7 @@ pub fn try_build_platform_command(
             }
         };
 
-        if let Some(batch_path) = resolve_windows_batch_target(exe, search_dir, env_slice) {
+        if let Some(batch_path) = resolve_windows_batch_target(exe, search_dir, env_slice)? {
             let comspec = env_slice
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("COMSPEC"))
@@ -683,7 +722,16 @@ pub fn build_platform_command(
     }
 }
 
-const TOKEN_GROUP_TARGET: &[&str] = &["ssh", "env", "secret", "password", "token", "keychain"];
+const TOKEN_GROUP_TARGET: &[&str] = &[
+    "ssh",
+    "env",
+    "secret",
+    "password",
+    "token",
+    "keychain",
+    "api_key",
+    "credentials",
+];
 
 /// Performs lightweight offline screening on user-supplied text before persisting
 /// into durable rule seeds or export bundles.

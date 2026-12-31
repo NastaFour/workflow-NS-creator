@@ -315,3 +315,44 @@ test("JDR1-B03: blueprint JSON handles 0.275 epsilon, BOM, non-numeric scale, ca
   // Unrelated invalid JSON is ignored.
   assert.deepEqual(checkBlueprintJson("other.json", "{broken"), []);
 });
+
+test("JDR2-B03: inline Luau if-expr in while loop, commented .rbxmx Item, and unresolved RBX999 referent", () => {
+  const inlineIfLuau = `while true do
+  local v = if true then 1 else 0
+  local w = if false then (if true then 2 else 3) else 4
+end
+while true do
+  local ok = if true then 1 else 0
+  task.wait(0.1)
+end
+`;
+  const loopFindings = checkLuauFile("inline-if.luau", inlineIfLuau);
+  assert.equal(loopFindings.length, 1, JSON.stringify(loopFindings));
+  assert.equal(loopFindings[0].rule_id, "RBX3D-UNYIELDED-LOOP");
+  assert.equal(loopFindings[0].line, 1);
+
+  const commentedAndUnresolved = `<roblox version="4">
+  <!--
+  <Item class="Part" referent="RBX999">
+    <Properties><string name="Name">Ghost</string></Properties>
+  </Item>
+  -->
+  <Item class="Motor6D" referent="RBX2">
+    <Properties>
+      <string name="Name">UnresolvedMotor</string>
+      <Ref name="Part1">RBX999</Ref>
+    </Properties>
+  </Item>
+  <Item class="Keyframe" referent="RBX3">
+    <Properties><string name="Name">Walk</string></Properties>
+    <Item class="Pose" referent="RBX4">
+      <Properties><string name="Name">Root</string></Properties>
+      <Item class="Pose" referent="RBX5">
+        <Properties><string name="Name">UnresolvedMotor</string></Properties>
+      </Item>
+    </item>
+  </Item>
+</roblox>`;
+  // Unresolved RBX999 must NOT fall back to motor.name ("UnresolvedMotor") or match commented Ghost!
+  assert.deepEqual(checkRbxmxFile("unresolved.rbxmx", commentedAndUnresolved), []);
+});
