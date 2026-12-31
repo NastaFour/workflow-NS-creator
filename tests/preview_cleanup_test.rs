@@ -516,3 +516,58 @@ fn windows_spawn_rejects_embedded_nul_in_exe_and_args() -> Result<(), Box<dyn st
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn wait_ready_probe_since_log_glob_ignores_stale_and_succeeds_on_delta(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use workflow_creator::preview::wait_ready_probe_since;
+    use workflow_creator::schema::{PreviewProfile, ReadyProbe};
+
+    let temp = tempfile::tempdir()?;
+    let logs_dir = temp.path().join("logs");
+    fs::create_dir_all(&logs_dir)?;
+    let log_file = logs_dir.join("studio.log");
+    fs::write(&log_file, "stale-line-before-launch\n")?;
+
+    let profile = PreviewProfile {
+        launch_cmd: "echo ready".to_string(),
+        ready_probe: ReadyProbe {
+            kind: "log_glob".to_string(),
+            url: None,
+        },
+        capture_cmd: None,
+        ttl_secs: 5,
+        kill_on_cleanup: false,
+        log_watch_globs: vec!["logs/*.log".to_string()],
+        mutex_name: None,
+    };
+
+    let wm = capture_log_watermarks(temp.path(), &profile.log_watch_globs)?;
+    let stale_res = wait_ready_probe_since(
+        &profile,
+        temp.path(),
+        0,
+        Duration::from_millis(250),
+        Some(&wm),
+    )
+    .await;
+    assert!(
+        matches!(stale_res, Err(PreviewError::ProbeTimeout { .. })),
+        "expected ProbeTimeout on stale pre-existing log, got {stale_res:?}"
+    );
+
+    fs::write(&log_file, "stale-line-before-launch\nfresh-ready-event\n")?;
+    let fresh_res = wait_ready_probe_since(
+        &profile,
+        temp.path(),
+        0,
+        Duration::from_millis(500),
+        Some(&wm),
+    )
+    .await;
+    assert!(
+        fresh_res.is_ok(),
+        "expected Ok on fresh delta, got {fresh_res:?}"
+    );
+    Ok(())
+}

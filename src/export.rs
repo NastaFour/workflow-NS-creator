@@ -1,35 +1,45 @@
+use std::collections::BTreeSet;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tempfile::Builder;
 use thiserror::Error;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use crate::host_port::{run_doctor, DoctorReport};
-use crate::schema::{
-    validate_antigravity_plugin_json, validate_skill_frontmatter, validate_spec, EvalCase,
-    EvalsSpec, ExportedConfig, ExternalPluginManifest, ManifestFileEntry, PluginAuthor,
-    PluginJsonAllowed, SchemaError, SecurityReceipt, ValidationMeta, WorkflowManifest,
-    WorkflowSpec,
+use crate::host_port::{
+    run_doctor, run_prompt_shield_with_paths, DoctorReport, PromptShieldVerdict,
 };
+use crate::proc::{
+    detect_unsafe_text, is_safe_relative_path, rename_with_retry, run_command_with_timeout,
+    sha256_hex, write_file_atomic,
+};
+use crate::review_ui::{is_valid_candidate_id, ApprovedRuleSeed};
+use crate::schema::{
+    resolve_os_appdata_dir, validate_antigravity_plugin_json, validate_skill_frontmatter,
+    validate_spec, EvalCase, EvalsSpec, ExportedConfig, ExternalPluginManifest, ManifestFileEntry,
+    ObservationProvenance, ObservationRecord, PluginAuthor, PluginJsonAllowed, SchemaError,
+    SecurityReceipt, ValidationMeta, WorkflowManifest, WorkflowSpec,
+};
+use crate::state::{now_ms, run_dir};
 
 const EMBED_INSTALL_MJS: &str = include_str!("../install.mjs");
 const EMBED_LOGO_SVG: &str = include_str!("../assets/logo.svg");
 const EMBED_MEMORY_MJS: &str = include_str!("../templates/memory.mjs");
 const EMBED_VERIFY_FLOORS_MJS: &str = include_str!("../templates/verify-floors.mjs");
 const EMBED_PACK_WEB_RULES: &str = include_str!("../packs/web-localhost/rules.md");
+const EMBED_WEB_OPTIMIZE_WEBP: &str =
+    include_str!("../packs/web-localhost/scripts/optimize-webp.mjs");
 const EMBED_PACK_ASSISTED_RULES: &str = include_str!("../packs/assisted-external/rules.md");
 const EMBED_PACK_ROBLOX_RULES: &str = include_str!("../packs/roblox-vfx/rules.md");
 const EMBED_ROBLOX_LUAU_CHECKER: &str =
     include_str!("../packs/roblox-vfx/scripts/check-luau-floors.mjs");
+const EMBED_PACK_ROBLOX_3D_RULES: &str = include_str!("../packs/roblox-3d/rules.md");
+const EMBED_ROBLOX_3D_CHECKER: &str =
+    include_str!("../packs/roblox-3d/scripts/check-roblox-3d-floors.mjs");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityFinding {
@@ -46,6 +56,10 @@ pub enum ExportError {
     SecurityBlocked(Vec<SecurityFinding>),
     #[error("export target already exists: {0} (pass --force to overwrite)")]
     TargetExists(PathBuf),
+    #[error("bundle directory missing or lacks plugin.json: {0}")]
+    InvalidBundle(PathBuf),
+    #[error("invalid source directory: {0}")]
+    InvalidSourceDir(PathBuf),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
@@ -72,10 +86,30 @@ pub struct ExportResult {
     pub agy_validated: bool,
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum AuditSeverity {
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditFinding {
+    pub check: String,
+    pub severity: AuditSeverity,
+    pub rel_path: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditReport {
+    pub bundle_dir: PathBuf,
+    pub workflow_slug: String,
+    pub manifest_updated: bool,
+    pub errors: usize,
+    pub warnings: usize,
+    pub pass: bool,
+    pub findings: Vec<AuditFinding>,
 }
 
 fn current_utc_rfc3339() -> String {
@@ -224,6 +258,13 @@ fn has_inward_creator_ref(rel_path: &str, text: &str) -> bool {
         "workflow NS creator",
         "src/export.rs",
         "src/host_port.rs",
+        "src/eval.rs",
+        "src/preview.rs",
+        "src/review_ui.rs",
+        "src/schema.rs",
+        "src/state.rs",
+        "src/main.rs",
+        "src/proc.rs",
     ];
     bad_markers.iter().any(|m| text.contains(m))
 }
@@ -349,6 +390,7 @@ fn render_skill_md(spec: &WorkflowSpec) -> String {
         "web-localhost" => format!("\n{EMBED_PACK_WEB_RULES}"),
         "assisted-external" => format!("\n{EMBED_PACK_ASSISTED_RULES}"),
         "roblox-vfx" => format!("\n{EMBED_PACK_ROBLOX_RULES}"),
+        "roblox-3d" => format!("\n{EMBED_PACK_ROBLOX_3D_RULES}"),
         _ => String::new(),
     };
     let desc = format!(
@@ -364,9 +406,7 @@ license: MIT\n\
 allowed-tools: Read Write Edit Glob Grep Bash(node:*) Bash(python:*) Bash(engram:*)\n\
 allows-script-exec: \"Standalone _kernel/memory.mjs and verify-floors.mjs invoke engram or configured floor verify commands\"\n\
 allows-curl: \"Detection blocklist token only; memory.mjs never invokes curl\"\n\
-metadata:\n\
-  version: \"0.1.0\"\n\
-  pack: \"{pack}\"\n\
+metadata:\n  version: \"{pkg_ver}\"\n  pack: \"{pack}\"\n\
 ---\n\n\
 # {display}\n\n\
 Primary Goal: {goal}\n\n\
@@ -382,6 +422,8 @@ Exit `3` (`QUARANTINED`) halts ingestion immediately without echoing payloads. I
 {pack_rules}\n\
 ## Non-Goals\n\n\
 {non_goals}\n\n\
+## Anti-Bloat & Memory Rule\n\n\
+Keep `SKILL.md` <= 3,000 tokens; store lessons in `memory/` or graduate into `evals/`/`scripts/`.\n\n\
 ## Creative Variance & Anti-Anchors\n\n\
 Treat prior exemplar visual styles returned by `memory.mjs search \"<query>\" --anti-anchors` as excluded motifs when tackling new creative concepts. Respect `variance_level` in `config.default.json`.\n\n\
 ## Standalone Commands\n\n\
@@ -389,6 +431,9 @@ Treat prior exemplar visual styles returned by `memory.mjs search \"<query>\" --
 node skills/{slug}/scripts/_kernel/verify-floors.mjs --json\n\
 node skills/{slug}/scripts/_kernel/memory.mjs inspect --json\n\
 node skills/{slug}/scripts/_kernel/memory.mjs search \"<query>\" --anti-anchors --json\n\
+node skills/{slug}/scripts/_kernel/memory.mjs save --topic-key \"<key>\" --title \"<title>\" --layer floor_invariant --content \"<lesson>\"\n\
+node skills/{slug}/scripts/_kernel/memory.mjs teach --file \"<lesson.md>\"\n\
+node skills/{slug}/scripts/_kernel/memory.mjs consolidate\n\
 node skills/{slug}/scripts/_kernel/memory.mjs forget \"<topic_key>\"\n\
 node skills/{slug}/scripts/_kernel/memory.mjs freeze\n\
 node skills/{slug}/scripts/_kernel/memory.mjs freeze --off\n\
@@ -396,6 +441,7 @@ node skills/{slug}/scripts/_kernel/memory.mjs variance 0.5\n\
 ```\n",
         slug = spec.workflow_slug,
         desc = escape_yaml_double_quoted(&desc),
+        pkg_ver = env!("CARGO_PKG_VERSION"),
         pack = spec.pack,
         display = spec.display_name,
         goal = spec.objective.primary_goal,
@@ -417,25 +463,6 @@ Standalone workflow exported for multi-host coding agents.\n\n\
         display = spec.display_name,
         slug = spec.workflow_slug,
     )
-}
-
-fn rename_with_retry(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
-    let mut last_err = None;
-    for attempt in 0..5u64 {
-        match fs::rename(src, dst) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                let is_sharing =
-                    cfg!(target_os = "windows") && matches!(err.raw_os_error(), Some(5) | Some(32));
-                if !is_sharing || attempt == 4 {
-                    return Err(err);
-                }
-                last_err = Some(err);
-                thread::sleep(Duration::from_millis(80 * (attempt + 1)));
-            }
-        }
-    }
-    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
 fn commit_staged_dir(staging: &Path, dest: &Path, force: bool) -> Result<(), ExportError> {
@@ -465,218 +492,6 @@ fn commit_staged_dir(staging: &Path, dest: &Path, force: bool) -> Result<(), Exp
 }
 
 const EXTERNAL_SCANNER_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_SCANNER_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
-
-fn read_pipe_capped(mut pipe: impl Read, max_bytes: usize) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match pipe.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                let remaining = max_bytes.saturating_sub(buf.len());
-                if remaining > 0 {
-                    let take = n.min(remaining);
-                    buf.extend_from_slice(&chunk[..take]);
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    buf
-}
-
-#[cfg(unix)]
-fn terminate_process_group(pid: u32) {
-    if pid > 0 && pid <= i32::MAX as u32 {
-        // SAFETY: `cmd.process_group(0)` placed the child in its own process group with pgid == pid.
-        unsafe {
-            let _ = libc::kill(-(pid as i32), libc::SIGKILL);
-        }
-    }
-}
-
-#[cfg(windows)]
-struct Win32JobGuard {
-    handle: windows_sys::Win32::Foundation::HANDLE,
-}
-
-#[cfg(windows)]
-impl Win32JobGuard {
-    fn assign_child(child: &std::process::Child) -> Option<Self> {
-        use std::mem::size_of;
-        use std::os::windows::io::AsRawHandle;
-        use std::ptr::{null, null_mut};
-        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        };
-
-        // SAFETY: Standard Win32 Job Object setup with zeroed struct and validated handles.
-        unsafe {
-            let job = CreateJobObjectW(null(), null_mut());
-            if job.is_null() {
-                return None;
-            }
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let set_ok = SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                &info as *const _ as *const std::ffi::c_void,
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            );
-            if set_ok == 0 {
-                CloseHandle(job);
-                return None;
-            }
-            let proc_handle = child.as_raw_handle() as HANDLE;
-            if AssignProcessToJobObject(job, proc_handle) == 0 {
-                CloseHandle(job);
-                return None;
-            }
-            Some(Self { handle: job })
-        }
-    }
-
-    fn terminate(&self) {
-        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-        if !self.handle.is_null() {
-            // SAFETY: `self.handle` is a valid Job Object owned exclusively by this guard.
-            unsafe {
-                let _ = TerminateJobObject(self.handle, 1);
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for Win32JobGuard {
-    fn drop(&mut self) {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-        if !self.handle.is_null() {
-            // SAFETY: `self.handle` was returned by CreateJobObjectW and is closed exactly once here.
-            unsafe {
-                let _ = TerminateJobObject(self.handle, 1);
-                CloseHandle(self.handle);
-            }
-            self.handle = std::ptr::null_mut();
-        }
-    }
-}
-
-fn format_timeout(timeout: Duration) -> String {
-    if timeout.as_secs() > 0 {
-        format!("command timed out after {}s", timeout.as_secs())
-    } else {
-        format!("command timed out after {}ms", timeout.as_millis())
-    }
-}
-
-fn run_command_with_timeout(
-    cmd: &mut Command,
-    timeout: Duration,
-) -> Result<std::process::Output, String> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-
-    let mut child = cmd.spawn().map_err(|err| err.to_string())?;
-    #[cfg(windows)]
-    let job = Win32JobGuard::assign_child(&child);
-
-    let terminate_tree = |c: &mut std::process::Child| {
-        #[cfg(windows)]
-        if let Some(ref j) = job {
-            j.terminate();
-        }
-        #[cfg(unix)]
-        terminate_process_group(c.id());
-        let _ = c.kill();
-        let _ = c.wait();
-    };
-
-    let (stdout_tx, stdout_rx) = mpsc::sync_channel::<Vec<u8>>(1);
-    if let Some(pipe) = child.stdout.take() {
-        thread::spawn(move || {
-            let _ = stdout_tx.send(read_pipe_capped(pipe, MAX_SCANNER_OUTPUT_BYTES));
-        });
-    } else {
-        let _ = stdout_tx.send(Vec::new());
-    }
-
-    let (stderr_tx, stderr_rx) = mpsc::sync_channel::<Vec<u8>>(1);
-    if let Some(pipe) = child.stderr.take() {
-        thread::spawn(move || {
-            let _ = stderr_tx.send(read_pipe_capped(pipe, MAX_SCANNER_OUTPUT_BYTES));
-        });
-    } else {
-        let _ = stderr_tx.send(Vec::new());
-    }
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    terminate_tree(&mut child);
-                    let drain_deadline = Instant::now() + Duration::from_millis(100);
-                    let _ = stdout_rx
-                        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
-                    let _ = stderr_rx
-                        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
-                    return Err(format_timeout(timeout));
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                thread::sleep(Duration::from_millis(25).min(remaining));
-            }
-            Err(err) => {
-                terminate_tree(&mut child);
-                return Err(err.to_string());
-            }
-        }
-    };
-
-    let stream_deadline = Instant::now()
-        + deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_secs(2));
-    let stdout =
-        match stdout_rx.recv_timeout(stream_deadline.saturating_duration_since(Instant::now())) {
-            Ok(bytes) => bytes,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                terminate_tree(&mut child);
-                return Err("command output streams did not close before timeout".to_string());
-            }
-        };
-    let stderr =
-        match stderr_rx.recv_timeout(stream_deadline.saturating_duration_since(Instant::now())) {
-            Ok(bytes) => bytes,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                terminate_tree(&mut child);
-                return Err("command output streams did not close before timeout".to_string());
-            }
-        };
-
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    })
-}
 
 fn run_external_gates_with_doctor(
     doc: &DoctorReport,
@@ -730,34 +545,31 @@ fn run_external_gates_with_doctor(
     if doc.python.found {
         let py_exe = doc.python.path.as_deref().unwrap_or("python");
         if let Some(shield) = &doc.skills_gv.prompt_shield {
-            let mut cmd = Command::new(py_exe);
-            cmd.args([
-                shield.as_str(),
-                staging_str.as_ref(),
-                "--paranoia",
-                "9",
-                "--decode-depth",
-                "8",
-                "--quarantine-strictness",
-                "10",
-            ]);
-            match run_command_with_timeout(&mut cmd, EXTERNAL_SCANNER_TIMEOUT) {
-                Ok(out) => {
-                    let code = out.status.code().unwrap_or(1);
-                    shield_exit = Some(code);
-                    if code != 0 {
-                        findings.push(SecurityFinding {
-                            rule_id: "PROMPT-SHIELD".to_string(),
-                            rel_path: ".".to_string(),
-                            message: format!("safe_read.py exited with code {code}"),
-                        });
-                    }
+            match run_prompt_shield_with_paths(py_exe, shield.as_str(), staging_path) {
+                PromptShieldVerdict::Clean => {
+                    shield_exit = Some(0);
                 }
-                Err(err) => {
+                PromptShieldVerdict::Quarantined {
+                    exit_code,
+                    coordinates,
+                } => {
+                    shield_exit = Some(exit_code);
+                    findings.push(SecurityFinding {
+                        rule_id: "PROMPT-SHIELD".to_string(),
+                        rel_path: ".".to_string(),
+                        message: format!(
+                            "safe_read.py quarantined bundle (exit {exit_code}, coords: {})",
+                            coordinates.join(", ")
+                        ),
+                    });
+                }
+                PromptShieldVerdict::Unavailable { warning } => {
                     findings.push(SecurityFinding {
                         rule_id: "EXTERNAL-SCANNER-ERROR".to_string(),
                         rel_path: ".".to_string(),
-                        message: format!("failed to execute prompt_shield via `{py_exe}`: {err}"),
+                        message: format!(
+                            "failed to execute prompt_shield via `{py_exe}`: {warning}"
+                        ),
                     });
                 }
             }
@@ -807,14 +619,6 @@ fn run_external_gates_with_doctor(
     (scanner_mode, spector_exit, shield_exit, agy_ok, findings)
 }
 
-fn run_external_gates(
-    staging_path: &Path,
-    slug: &str,
-) -> (String, Option<i32>, Option<i32>, bool, Vec<SecurityFinding>) {
-    let doc = run_doctor();
-    run_external_gates_with_doctor(&doc, staging_path, slug)
-}
-
 fn write_file(root: &Path, rel: &str, content: &str) -> Result<(), std::io::Error> {
     let full = root.join(rel);
     if let Some(parent) = full.parent() {
@@ -823,7 +627,401 @@ fn write_file(root: &Path, rel: &str, content: &str) -> Result<(), std::io::Erro
     fs::write(full, content)
 }
 
+fn is_manifest_excluded(rel: &str, slug: &str) -> bool {
+    rel == "memory/observations.jsonl"
+        || rel == "memory/state.json"
+        || rel == format!("skills/{slug}/references/workflow.manifest.json")
+}
+
+fn file_role(rel: &str) -> &'static str {
+    if rel.contains("/_kernel/") || rel == "install.mjs" {
+        "kernel"
+    } else if rel.starts_with("evals/") {
+        "eval"
+    } else if rel.starts_with("assets/") {
+        "asset"
+    } else if rel.ends_with(".md") {
+        "doc"
+    } else {
+        "manifest"
+    }
+}
+
+fn build_manifest_entries(
+    bundle_root: &Path,
+    slug: &str,
+    file_paths: &[(String, PathBuf)],
+) -> Result<Vec<ManifestFileEntry>, std::io::Error> {
+    let _ = bundle_root;
+    let mut manifest_files = Vec::new();
+    for (rel, path) in file_paths {
+        if is_manifest_excluded(rel, slug) {
+            continue;
+        }
+        let bytes = fs::read(path)?;
+        manifest_files.push(ManifestFileEntry {
+            rel_path: rel.clone(),
+            sha256: sha256_hex(&bytes),
+            role: file_role(rel).to_string(),
+        });
+    }
+    Ok(manifest_files)
+}
+
+fn write_pack_scripts(skill_kernel: &Path, pack: &str) -> Result<usize, std::io::Error> {
+    let mut written = 0usize;
+    match pack {
+        "roblox-vfx" => {
+            fs::write(
+                skill_kernel.join("check-luau-floors.mjs"),
+                EMBED_ROBLOX_LUAU_CHECKER,
+            )?;
+            written += 1;
+        }
+        "roblox-3d" => {
+            fs::write(
+                skill_kernel.join("check-roblox-3d-floors.mjs"),
+                EMBED_ROBLOX_3D_CHECKER,
+            )?;
+            written += 1;
+        }
+        "web-localhost" => {
+            fs::write(
+                skill_kernel.join("optimize-webp.mjs"),
+                EMBED_WEB_OPTIMIZE_WEBP,
+            )?;
+            written += 1;
+        }
+        _ => {}
+    }
+    Ok(written)
+}
+
+fn check_no_symlinks_recursive(
+    root: &Path,
+    dir: &Path,
+    symlinks: &mut Vec<String>,
+) -> Result<(), std::io::Error> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if meta.file_type().is_symlink() {
+            symlinks.push(rel);
+        } else if meta.is_dir() {
+            check_no_symlinks_recursive(root, &path, symlinks)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_candidate_subdir(
+    src_root: &Path,
+    dst_root: &Path,
+    skip_dir_name: Option<&str>,
+    skip_file_name: Option<&str>,
+) -> Result<(), ExportError> {
+    if !src_root.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst_root)?;
+    for entry in fs::read_dir(src_root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(ExportError::SecurityBlocked(vec![SecurityFinding {
+                rule_id: "SYMLINK-FORBIDDEN".to_string(),
+                rel_path: name,
+                message: "symlinks are forbidden in candidate overlay".to_string(),
+            }]));
+        }
+        if meta.is_dir() {
+            if skip_dir_name == Some(name.as_str()) {
+                continue;
+            }
+            copy_candidate_subdir(&path, &dst_root.join(&name), None, None)?;
+        } else if meta.is_file() {
+            if skip_file_name == Some(name.as_str()) {
+                continue;
+            }
+            fs::copy(&path, dst_root.join(&name))?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_candidate_overlay_dir(
+    run_id: &str,
+    from_dir: Option<&Path>,
+) -> Result<Option<PathBuf>, ExportError> {
+    if let Some(dir) = from_dir {
+        if !dir.is_dir() {
+            return Err(ExportError::InvalidSourceDir(dir.to_path_buf()));
+        }
+        return Ok(Some(dir.to_path_buf()));
+    }
+    let Ok(appdata) = resolve_os_appdata_dir() else {
+        return Ok(None);
+    };
+    let feedback_path = run_dir(&appdata, run_id).join("feedback.json");
+    if !feedback_path.is_file() {
+        return Ok(None);
+    }
+    let Ok(raw) = fs::read_to_string(&feedback_path) else {
+        return Ok(None);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(None);
+    };
+    let Some(winner_id) = val.get("winner_id").and_then(serde_json::Value::as_str) else {
+        return Ok(None);
+    };
+    if !is_valid_candidate_id(winner_id) {
+        return Ok(None);
+    }
+    let cand_dir = run_dir(&appdata, run_id).join("candidates").join(winner_id);
+    if cand_dir.is_dir() {
+        Ok(Some(cand_dir))
+    } else {
+        Ok(None)
+    }
+}
+
+fn overlay_candidate(
+    cand_dir: &Path,
+    sroot: &Path,
+    slug: &str,
+    evals: &mut EvalsSpec,
+) -> Result<(), ExportError> {
+    let mut symlinks = Vec::new();
+    check_no_symlinks_recursive(cand_dir, cand_dir, &mut symlinks)?;
+    if !symlinks.is_empty() {
+        symlinks.sort();
+        let findings = symlinks
+            .into_iter()
+            .map(|rel| SecurityFinding {
+                rule_id: "SYMLINK-FORBIDDEN".to_string(),
+                rel_path: rel,
+                message: "symlinks are forbidden in candidate overlay".to_string(),
+            })
+            .collect();
+        return Err(ExportError::SecurityBlocked(findings));
+    }
+
+    let nested_skill = cand_dir.join("skills").join(slug);
+    let cand_skill_root = if nested_skill.is_dir() {
+        nested_skill
+    } else {
+        cand_dir.to_path_buf()
+    };
+
+    let dst_skill_root = sroot.join("skills").join(slug);
+
+    // Overlay SKILL.md if present in candidate.
+    let cand_skill_md = cand_skill_root.join("SKILL.md");
+    if cand_skill_md.is_file() {
+        fs::create_dir_all(&dst_skill_root)?;
+        fs::copy(&cand_skill_md, dst_skill_root.join("SKILL.md"))?;
+    }
+
+    // Copy custom scripts/ (never overwriting _kernel/).
+    copy_candidate_subdir(
+        &cand_skill_root.join("scripts"),
+        &dst_skill_root.join("scripts"),
+        Some("_kernel"),
+        None,
+    )?;
+
+    // Copy custom references/ (never overwriting workflow.manifest.json).
+    copy_candidate_subdir(
+        &cand_skill_root.join("references"),
+        &dst_skill_root.join("references"),
+        None,
+        Some("workflow.manifest.json"),
+    )?;
+
+    // Merge evals/evals.json cases by id (keeping starter cases intact).
+    let cand_evals_path = if cand_dir.join("evals").join("evals.json").is_file() {
+        Some(cand_dir.join("evals").join("evals.json"))
+    } else if cand_skill_root.join("evals").join("evals.json").is_file() {
+        Some(cand_skill_root.join("evals").join("evals.json"))
+    } else {
+        None
+    };
+    if let Some(evals_path) = cand_evals_path {
+        let raw = fs::read_to_string(&evals_path)?;
+        if let Ok(cand_evals) = serde_json::from_str::<EvalsSpec>(&raw) {
+            let mut existing_ids: BTreeSet<String> =
+                evals.cases.iter().map(|c| c.id.clone()).collect();
+            for case in cand_evals.cases {
+                if existing_ids.insert(case.id.clone()) {
+                    evals.cases.push(case);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn seed_approved_rules_into_observations(
+    appdata_dir: &Path,
+    run_id: &str,
+    slug: &str,
+    existing_obs: &mut String,
+) -> Result<(), std::io::Error> {
+    let seed_path = run_dir(appdata_dir, run_id).join("approved-rules.jsonl");
+    if !seed_path.is_file() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(&seed_path)?;
+    let mut seen_topics = BTreeSet::new();
+    for line in existing_obs.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(topic) = val.get("topic_key").and_then(serde_json::Value::as_str) {
+                seen_topics.insert(topic.to_string());
+            }
+        }
+    }
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(seed) = serde_json::from_str::<ApprovedRuleSeed>(trimmed) else {
+            continue;
+        };
+        if seed.topic_key.trim().is_empty()
+            || detect_unsafe_text(&seed.topic_key).is_some()
+            || detect_unsafe_text(&seed.title).is_some()
+            || detect_unsafe_text(&seed.content).is_some()
+        {
+            continue;
+        }
+        if !seen_topics.insert(seed.topic_key.clone()) {
+            continue;
+        }
+        let topic_hash = sha256_hex(seed.topic_key.as_bytes());
+        let record = ObservationRecord {
+            schema_version: "1.0".to_string(),
+            id: format!("seed-{}", &topic_hash[..12.min(topic_hash.len())]),
+            workflow_slug: slug.to_string(),
+            topic_key: seed.topic_key,
+            title: seed.title,
+            r#type: if seed.r#type.is_empty() {
+                "pattern".to_string()
+            } else {
+                seed.r#type
+            },
+            layer: if seed.layer.is_empty() {
+                "floor_invariant".to_string()
+            } else {
+                seed.layer
+            },
+            motif_tags: Vec::new(),
+            scope: "workflow".to_string(),
+            content: seed.content.clone(),
+            provenance: ObservationProvenance {
+                run_id: run_id.to_string(),
+                artifact_sha256: sha256_hex(seed.content.as_bytes()),
+            },
+            updated_at_ms: if seed.updated_at_ms > 0 {
+                seed.updated_at_ms
+            } else {
+                now_ms()
+            },
+        };
+        if let Ok(json_line) = serde_json::to_string(&record) {
+            if !existing_obs.is_empty() && !existing_obs.ends_with('\n') {
+                existing_obs.push('\n');
+            }
+            existing_obs.push_str(&json_line);
+            existing_obs.push('\n');
+        }
+    }
+    Ok(())
+}
+
+fn load_existing_manifest(bundle_dir: &Path, slug: &str) -> Option<WorkflowManifest> {
+    let path = bundle_dir
+        .join("skills")
+        .join(slug)
+        .join("references")
+        .join("workflow.manifest.json");
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_manifest_preserving_meta(
+    bundle_dir: &Path,
+    slug: &str,
+    file_paths: &[(String, PathBuf)],
+    existing: Option<&WorkflowManifest>,
+) -> Result<PathBuf, ExportError> {
+    let now_utc = current_utc_rfc3339();
+    let files = build_manifest_entries(bundle_dir, slug, file_paths)?;
+    let (created_by, validation, security_receipt) = match existing {
+        Some(prev) => (
+            prev.created_by.clone(),
+            prev.validation.clone(),
+            prev.security_receipt.clone(),
+        ),
+        None => (
+            format!("workflow-creator@{}", env!("CARGO_PKG_VERSION")),
+            ValidationMeta {
+                agy_validated: false,
+                validated_agy_version: None,
+            },
+            SecurityReceipt {
+                scanner_mode: "builtin_only".to_string(),
+                skill_spector_exit: None,
+                prompt_shield_exit: None,
+                audited_at_utc: now_utc.clone(),
+            },
+        ),
+    };
+    let manifest = WorkflowManifest {
+        schema_version: "1.0".to_string(),
+        workflow_slug: slug.to_string(),
+        created_by,
+        exported_at_utc: now_utc,
+        validation,
+        files,
+        security_receipt,
+    };
+    let manifest_path = bundle_dir
+        .join("skills")
+        .join(slug)
+        .join("references")
+        .join("workflow.manifest.json");
+    let body = serde_json::to_string_pretty(&manifest)? + "\n";
+    write_file_atomic(&manifest_path, body.as_bytes())?;
+    Ok(manifest_path)
+}
+
 pub fn export_bundle(opts: &ExportOptions) -> Result<ExportResult, ExportError> {
+    export_bundle_from(opts, None)
+}
+
+pub fn export_bundle_from(
+    opts: &ExportOptions,
+    from_dir: Option<&Path>,
+) -> Result<ExportResult, ExportError> {
     let spec_raw = fs::read_to_string(&opts.spec_path)?;
     let spec: WorkflowSpec = serde_json::from_str(&spec_raw)?;
     validate_spec(&spec)?;
@@ -833,6 +1031,9 @@ pub fn export_bundle(opts: &ExportOptions) -> Result<ExportResult, ExportError> 
     let final_dest = opts.target_dir.join(slug);
 
     if opts.update_scripts {
+        if !final_dest.join("plugin.json").is_file() {
+            return Err(ExportError::InvalidBundle(final_dest));
+        }
         let skill_kernel = final_dest
             .join("skills")
             .join(slug)
@@ -845,21 +1046,44 @@ pub fn export_bundle(opts: &ExportOptions) -> Result<ExportResult, ExportError> 
             EMBED_VERIFY_FLOORS_MJS,
         )?;
         fs::write(final_dest.join("install.mjs"), EMBED_INSTALL_MJS)?;
-        let mut files_written = 3;
-        if spec.pack == "roblox-vfx" {
-            fs::write(
-                skill_kernel.join("check-luau-floors.mjs"),
-                EMBED_ROBLOX_LUAU_CHECKER,
-            )?;
-            files_written += 1;
+        let mut files_written = 3 + write_pack_scripts(&skill_kernel, &spec.pack)?;
+
+        let findings = scan_bundle_static(&final_dest, slug)?;
+        if !findings.is_empty() {
+            return Err(ExportError::SecurityBlocked(findings));
         }
+
+        let mut file_paths = Vec::new();
+        let mut symlinks = Vec::new();
+        collect_bundle_files(&final_dest, &final_dest, &mut file_paths, &mut symlinks)?;
+        if !symlinks.is_empty() {
+            symlinks.sort();
+            let sym_findings = symlinks
+                .into_iter()
+                .map(|rel| SecurityFinding {
+                    rule_id: "SYMLINK-FORBIDDEN".to_string(),
+                    rel_path: rel,
+                    message: "symlinks are forbidden in export bundles".to_string(),
+                })
+                .collect();
+            return Err(ExportError::SecurityBlocked(sym_findings));
+        }
+        file_paths.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let existing_manifest = load_existing_manifest(&final_dest, slug);
+        write_manifest_preserving_meta(&final_dest, slug, &file_paths, existing_manifest.as_ref())?;
+        files_written += 1;
+
         return Ok(ExportResult {
             workflow_slug: slug.clone(),
             export_path: final_dest,
             mode: "update_scripts".to_string(),
             scanner_mode: "builtin_only".to_string(),
             files_written,
-            agy_validated: false,
+            agy_validated: existing_manifest
+                .as_ref()
+                .map(|m| m.validation.agy_validated)
+                .unwrap_or(false),
         });
     }
 
@@ -873,10 +1097,11 @@ pub fn export_bundle(opts: &ExportOptions) -> Result<ExportResult, ExportError> 
         .tempdir_in(&opts.target_dir)?;
     let sroot = staging.path();
 
+    let pkg_version = env!("CARGO_PKG_VERSION").to_string();
     let plugin_json = PluginJsonAllowed {
         name: slug.clone(),
         display_name: Some(spec.display_name.clone()),
-        version: Some("0.1.0".to_string()),
+        version: Some(pkg_version.clone()),
         description: format!(
             "Standalone {} workflow exported with engineering floors and prompt-shield research defaults.",
             spec.display_name
@@ -898,7 +1123,7 @@ pub fn export_bundle(opts: &ExportOptions) -> Result<ExportResult, ExportError> 
 
     let external_manifest = ExternalPluginManifest {
         name: slug.clone(),
-        version: "0.1.0".to_string(),
+        version: pkg_version,
         description: plugin_json.description.clone(),
         author: PluginAuthor {
             name: "NastaFour".to_string(),
@@ -913,7 +1138,7 @@ pub fn export_bundle(opts: &ExportOptions) -> Result<ExportResult, ExportError> 
         ..ExportedConfig::default()
     };
 
-    let evals = EvalsSpec {
+    let mut evals = EvalsSpec {
         schema_version: "1.0".to_string(),
         cases: vec![
             EvalCase {
@@ -965,40 +1190,62 @@ pub fn export_bundle(opts: &ExportOptions) -> Result<ExportResult, ExportError> 
         &format!("skills/{slug}/config.default.json"),
         &(serde_json::to_string_pretty(&exported_cfg)? + "\n"),
     )?;
-    write_file(
-        sroot,
-        &format!("skills/{slug}/scripts/_kernel/memory.mjs"),
-        EMBED_MEMORY_MJS,
-    )?;
-    write_file(
-        sroot,
-        &format!("skills/{slug}/scripts/_kernel/verify-floors.mjs"),
+    let skill_kernel = sroot.join("skills").join(slug).join("scripts/_kernel");
+    fs::create_dir_all(&skill_kernel)?;
+    fs::write(skill_kernel.join("memory.mjs"), EMBED_MEMORY_MJS)?;
+    fs::write(
+        skill_kernel.join("verify-floors.mjs"),
         EMBED_VERIFY_FLOORS_MJS,
     )?;
-    if spec.pack == "roblox-vfx" {
-        write_file(
-            sroot,
-            &format!("skills/{slug}/scripts/_kernel/check-luau-floors.mjs"),
-            EMBED_ROBLOX_LUAU_CHECKER,
-        )?;
+    let _ = write_pack_scripts(&skill_kernel, &spec.pack)?;
+
+    // Overlay winning or explicit candidate (precedence: from_dir > feedback.json winner_id > blank starter).
+    if let Some(cand_dir) = resolve_candidate_overlay_dir(&opts.run_id, from_dir)? {
+        overlay_candidate(&cand_dir, sroot, slug, &mut evals)?;
     }
+
     write_file(
         sroot,
         "evals/evals.json",
         &(serde_json::to_string_pretty(&evals)? + "\n"),
     )?;
-    write_file(sroot, "memory/observations.jsonl", "")?;
+
+    // Preserve existing memory files on --force and seed approved rules.
+    let mut obs_content = String::new();
+    if opts.force && final_dest.exists() {
+        let prev_obs = final_dest.join("memory/observations.jsonl");
+        if let Ok(meta) = fs::symlink_metadata(&prev_obs) {
+            if meta.is_file() {
+                obs_content = fs::read_to_string(&prev_obs)?;
+            }
+        }
+        let prev_state = final_dest.join("memory/state.json");
+        if let Ok(meta) = fs::symlink_metadata(&prev_state) {
+            if meta.is_file() {
+                let bytes = fs::read(&prev_state)?;
+                fs::create_dir_all(sroot.join("memory"))?;
+                fs::write(sroot.join("memory/state.json"), bytes)?;
+            }
+        }
+    }
+    if let Ok(appdata) = resolve_os_appdata_dir() {
+        seed_approved_rules_into_observations(&appdata, &opts.run_id, slug, &mut obs_content)?;
+    }
+    write_file(sroot, "memory/observations.jsonl", &obs_content)?;
 
     strip_python_bytecode(sroot)?;
 
     let mut findings = scan_bundle_static(sroot, slug)?;
-    let (scanner_mode, spector_exit, shield_exit, agy_validated) = if opts.run_external_scanners {
-        let (mode, se, pe, agy_ok, ext_findings) = run_external_gates(sroot, slug);
-        findings.extend(ext_findings);
-        (mode, se, pe, agy_ok)
-    } else {
-        ("builtin_only".to_string(), None, None, false)
-    };
+    let (scanner_mode, spector_exit, shield_exit, agy_validated, agy_version) =
+        if opts.run_external_scanners {
+            let doc = run_doctor();
+            let (mode, se, pe, agy_ok, ext_findings) =
+                run_external_gates_with_doctor(&doc, sroot, slug);
+            findings.extend(ext_findings);
+            (mode, se, pe, agy_ok, doc.agy.version)
+        } else {
+            ("builtin_only".to_string(), None, None, false, None)
+        };
 
     if !findings.is_empty() {
         return Err(ExportError::SecurityBlocked(findings));
@@ -1021,27 +1268,7 @@ pub fn export_bundle(opts: &ExportOptions) -> Result<ExportResult, ExportError> 
     }
     file_paths.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut manifest_files = Vec::new();
-    for (rel, path) in &file_paths {
-        let bytes = fs::read(path)?;
-        let role = if rel.contains("/_kernel/") || rel == "install.mjs" {
-            "kernel"
-        } else if rel.starts_with("evals/") {
-            "eval"
-        } else if rel.starts_with("assets/") {
-            "asset"
-        } else if rel.ends_with(".md") {
-            "doc"
-        } else {
-            "manifest"
-        };
-        manifest_files.push(ManifestFileEntry {
-            rel_path: rel.clone(),
-            sha256: sha256_hex(&bytes),
-            role: role.to_string(),
-        });
-    }
-
+    let manifest_files = build_manifest_entries(sroot, slug, &file_paths)?;
     let now_utc = current_utc_rfc3339();
     let manifest = WorkflowManifest {
         schema_version: "1.0".to_string(),
@@ -1050,11 +1277,7 @@ pub fn export_bundle(opts: &ExportOptions) -> Result<ExportResult, ExportError> 
         exported_at_utc: now_utc.clone(),
         validation: ValidationMeta {
             agy_validated,
-            validated_agy_version: if agy_validated {
-                run_doctor().agy.version
-            } else {
-                None
-            },
+            validated_agy_version: if agy_validated { agy_version } else { None },
         },
         files: manifest_files,
         security_receipt: SecurityReceipt {
@@ -1087,10 +1310,427 @@ pub fn export_bundle(opts: &ExportOptions) -> Result<ExportResult, ExportError> 
     })
 }
 
+fn extract_skill_metadata_version(content: &str) -> Option<String> {
+    let trimmed = content.trim_start_matches('\u{feff}');
+    let mut lines = trimmed.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return None;
+    }
+    let mut in_metadata = false;
+    for line in lines {
+        let line_trimmed = line.trim();
+        if line_trimmed == "---" {
+            break;
+        }
+        if line_trimmed.is_empty() || line_trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        if indent == 0 {
+            in_metadata = line_trimmed == "metadata:" || line_trimmed == "metadata :";
+            continue;
+        }
+        if in_metadata {
+            if let Some(rest) = line_trimmed.strip_prefix("version:") {
+                let val = rest
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .to_string();
+                if !val.is_empty() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Runs the 4-check standalone bundle audit:
+/// 1. Manifest SHA-256 integrity (excluding dynamic memory & manifest itself)
+/// 2. Version sync across plugin manifests and `SKILL.md` `metadata.version`
+/// 3. `SKILL.md` token budget + orphan bytecode / symlinks
+/// 4. Memory JSONL health + dual-mode `evals/evals.json` target confinement
+pub fn audit_bundle(
+    bundle_dir: &Path,
+    fix_manifest: bool,
+    strict: bool,
+) -> Result<AuditReport, ExportError> {
+    if !bundle_dir.is_dir() {
+        return Err(ExportError::InvalidBundle(bundle_dir.to_path_buf()));
+    }
+    let plugin_json_path = bundle_dir.join("plugin.json");
+    if !plugin_json_path.is_file() {
+        return Err(ExportError::InvalidBundle(bundle_dir.to_path_buf()));
+    }
+    let plugin_raw = fs::read_to_string(&plugin_json_path)?;
+    let plugin_val: serde_json::Value = serde_json::from_str(&plugin_raw)?;
+    let slug = plugin_val
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if slug.is_empty() {
+        return Err(ExportError::InvalidBundle(bundle_dir.to_path_buf()));
+    }
+
+    let mut file_paths = Vec::new();
+    let mut symlinks = Vec::new();
+    collect_bundle_files(bundle_dir, bundle_dir, &mut file_paths, &mut symlinks)?;
+    file_paths.sort_by(|a, b| a.0.cmp(&b.0));
+    symlinks.sort();
+
+    let mut findings = Vec::new();
+    let mut has_bytecode_or_symlink = false;
+
+    // Check 3 (symlinks and orphan bytecode).
+    for rel in &symlinks {
+        has_bytecode_or_symlink = true;
+        findings.push(AuditFinding {
+            check: "skill_and_hygiene".to_string(),
+            severity: AuditSeverity::Error,
+            rel_path: rel.clone(),
+            message: "symlink found in bundle".to_string(),
+        });
+    }
+    for (rel, _) in &file_paths {
+        if rel.ends_with(".pyc") || rel.ends_with(".pyo") || rel.contains("__pycache__/") {
+            has_bytecode_or_symlink = true;
+            findings.push(AuditFinding {
+                check: "skill_and_hygiene".to_string(),
+                severity: AuditSeverity::Error,
+                rel_path: rel.clone(),
+                message: "orphan Python bytecode file found in bundle".to_string(),
+            });
+        }
+    }
+
+    // Check 1: Manifest SHA-256 integrity.
+    let existing_manifest = load_existing_manifest(bundle_dir, &slug);
+    let mut manifest_updated = false;
+    let mut manifest_findings = Vec::new();
+
+    match &existing_manifest {
+        None => {
+            manifest_findings.push(AuditFinding {
+                check: "manifest_integrity".to_string(),
+                severity: AuditSeverity::Error,
+                rel_path: format!("skills/{slug}/references/workflow.manifest.json"),
+                message: "workflow.manifest.json is missing or invalid JSON".to_string(),
+            });
+        }
+        Some(manifest) => {
+            let mut actual_map = std::collections::BTreeMap::new();
+            for (rel, path) in &file_paths {
+                if is_manifest_excluded(rel, &slug) {
+                    continue;
+                }
+                let bytes = fs::read(path)?;
+                actual_map.insert(rel.clone(), sha256_hex(&bytes));
+            }
+            let mut expected_set = BTreeSet::new();
+            for entry in &manifest.files {
+                if is_manifest_excluded(&entry.rel_path, &slug) {
+                    continue;
+                }
+                expected_set.insert(entry.rel_path.clone());
+                match actual_map.get(&entry.rel_path) {
+                    None => {
+                        manifest_findings.push(AuditFinding {
+                            check: "manifest_integrity".to_string(),
+                            severity: AuditSeverity::Error,
+                            rel_path: entry.rel_path.clone(),
+                            message: "manifested file is missing".to_string(),
+                        });
+                    }
+                    Some(actual_sha) if actual_sha != &entry.sha256 => {
+                        manifest_findings.push(AuditFinding {
+                            check: "manifest_integrity".to_string(),
+                            severity: AuditSeverity::Error,
+                            rel_path: entry.rel_path.clone(),
+                            message: format!(
+                                "sha256 mismatch (expected {}, got {})",
+                                &entry.sha256[..12.min(entry.sha256.len())],
+                                &actual_sha[..12.min(actual_sha.len())]
+                            ),
+                        });
+                    }
+                    Some(_) => {}
+                }
+            }
+            for rel in actual_map.keys() {
+                if !expected_set.contains(rel) {
+                    manifest_findings.push(AuditFinding {
+                        check: "manifest_integrity".to_string(),
+                        severity: AuditSeverity::Error,
+                        rel_path: rel.clone(),
+                        message: "unmanifested file present in bundle".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    if fix_manifest {
+        if has_bytecode_or_symlink {
+            findings.push(AuditFinding {
+                check: "manifest_integrity".to_string(),
+                severity: AuditSeverity::Error,
+                rel_path: format!("skills/{slug}/references/workflow.manifest.json"),
+                message: "refusing --fix-manifest while symlinks or orphan bytecode exist"
+                    .to_string(),
+            });
+            findings.extend(manifest_findings);
+        } else {
+            write_manifest_preserving_meta(
+                bundle_dir,
+                &slug,
+                &file_paths,
+                existing_manifest.as_ref(),
+            )?;
+            manifest_updated = true;
+        }
+    } else {
+        findings.extend(manifest_findings);
+    }
+
+    // Check 2: Version sync.
+    let mut versions: Vec<(&str, Option<String>)> = Vec::new();
+    versions.push((
+        "plugin.json",
+        plugin_val
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+    ));
+    for rel in [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"] {
+        let p = bundle_dir.join(rel);
+        let ver = fs::read_to_string(&p)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| {
+                v.get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            });
+        versions.push((rel, ver));
+    }
+    let skill_md_rel = format!("skills/{slug}/SKILL.md");
+    let skill_md_path = bundle_dir.join(&skill_md_rel);
+    let skill_md_text = fs::read_to_string(&skill_md_path).ok();
+    let skill_ver = skill_md_text
+        .as_deref()
+        .and_then(extract_skill_metadata_version);
+    versions.push((skill_md_rel.as_str(), skill_ver));
+
+    let unique_versions: BTreeSet<String> =
+        versions.iter().filter_map(|(_, v)| v.clone()).collect();
+    if unique_versions.len() > 1 {
+        let summary = versions
+            .iter()
+            .map(|(f, v)| format!("{f}={}", v.as_deref().unwrap_or("<missing>")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        findings.push(AuditFinding {
+            check: "version_sync".to_string(),
+            severity: AuditSeverity::Error,
+            rel_path: "plugin.json".to_string(),
+            message: format!("version mismatch across manifests: {summary}"),
+        });
+    } else if versions.iter().any(|(_, v)| v.is_none()) {
+        let missing = versions
+            .iter()
+            .filter(|(_, v)| v.is_none())
+            .map(|(f, _)| *f)
+            .collect::<Vec<_>>()
+            .join(", ");
+        findings.push(AuditFinding {
+            check: "version_sync".to_string(),
+            severity: AuditSeverity::Warn,
+            rel_path: "plugin.json".to_string(),
+            message: format!("missing version field in: {missing}"),
+        });
+    }
+
+    // Check 3 (SKILL.md token budget).
+    if let Some(ref text) = skill_md_text {
+        let est_tokens = text.chars().count().div_ceil(4);
+        if est_tokens > 6000 {
+            findings.push(AuditFinding {
+                check: "skill_and_hygiene".to_string(),
+                severity: AuditSeverity::Error,
+                rel_path: skill_md_rel.clone(),
+                message: format!("SKILL.md exceeds hard token cap ({est_tokens} > 6000 tokens)"),
+            });
+        } else if est_tokens > 3000 {
+            findings.push(AuditFinding {
+                check: "skill_and_hygiene".to_string(),
+                severity: AuditSeverity::Warn,
+                rel_path: skill_md_rel.clone(),
+                message: format!(
+                    "SKILL.md exceeds recommended token budget ({est_tokens} > 3000 tokens)"
+                ),
+            });
+        }
+    } else {
+        findings.push(AuditFinding {
+            check: "skill_and_hygiene".to_string(),
+            severity: AuditSeverity::Error,
+            rel_path: skill_md_rel.clone(),
+            message: "SKILL.md is missing".to_string(),
+        });
+    }
+
+    // Check 4a: Memory JSONL health.
+    let obs_path = bundle_dir.join("memory/observations.jsonl");
+    if obs_path.is_file() {
+        let raw = fs::read_to_string(&obs_path)?;
+        let mut corrupt_lines = 0usize;
+        let mut seen_topics = BTreeSet::new();
+        let mut dup_topics = 0usize;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<serde_json::Value>(trimmed) {
+                Ok(val) => {
+                    if let Some(topic) = val.get("topic_key").and_then(serde_json::Value::as_str) {
+                        if !seen_topics.insert(topic.to_string()) {
+                            dup_topics += 1;
+                        }
+                    }
+                }
+                Err(_) => {
+                    corrupt_lines += 1;
+                }
+            }
+        }
+        if corrupt_lines > 0 {
+            findings.push(AuditFinding {
+                check: "memory_and_evals".to_string(),
+                severity: AuditSeverity::Error,
+                rel_path: "memory/observations.jsonl".to_string(),
+                message: format!("found {corrupt_lines} corrupt JSONL line(s)"),
+            });
+        }
+        if dup_topics > 0 {
+            findings.push(AuditFinding {
+                check: "memory_and_evals".to_string(),
+                severity: AuditSeverity::Warn,
+                rel_path: "memory/observations.jsonl".to_string(),
+                message: format!("found {dup_topics} duplicate uncompacted topic_key entry(s)"),
+            });
+        }
+    }
+
+    // Check 4b: Dual-mode evals/evals.json target confinement & existence check.
+    let evals_path = bundle_dir.join("evals/evals.json");
+    if evals_path.is_file() {
+        let raw = fs::read_to_string(&evals_path)?;
+        match serde_json::from_str::<EvalsSpec>(&raw) {
+            Err(err) => {
+                findings.push(AuditFinding {
+                    check: "memory_and_evals".to_string(),
+                    severity: AuditSeverity::Error,
+                    rel_path: "evals/evals.json".to_string(),
+                    message: format!("invalid evals.json schema: {err}"),
+                });
+            }
+            Ok(evals_spec) => {
+                let canon_bundle = fs::canonicalize(bundle_dir)?;
+                let skill_root = bundle_dir.join("skills").join(&slug);
+                let canon_skill_root = fs::canonicalize(&skill_root).ok();
+                let skill_prefix = format!("skills/{slug}/");
+
+                for case in &evals_spec.cases {
+                    let Some(target) = case.target.as_deref() else {
+                        continue;
+                    };
+                    if !is_safe_relative_path(target) {
+                        findings.push(AuditFinding {
+                            check: "memory_and_evals".to_string(),
+                            severity: AuditSeverity::Error,
+                            rel_path: "evals/evals.json".to_string(),
+                            message: format!(
+                                "eval case `{}` has unsafe target path `{target}`",
+                                case.id
+                            ),
+                        });
+                        continue;
+                    }
+                    let plugin_candidate = bundle_dir.join(target);
+                    let plugin_ok = if plugin_candidate.exists() {
+                        fs::canonicalize(&plugin_candidate)
+                            .map(|c| c != canon_bundle && c.starts_with(&canon_bundle))
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    if !plugin_ok {
+                        findings.push(AuditFinding {
+                            check: "memory_and_evals".to_string(),
+                            severity: AuditSeverity::Error,
+                            rel_path: "evals/evals.json".to_string(),
+                            message: format!(
+                                "eval case `{}` target `{target}` missing or escapes bundle root",
+                                case.id
+                            ),
+                        });
+                    }
+                    if let (Some(stripped), Some(ref canon_skill)) =
+                        (target.strip_prefix(&skill_prefix), &canon_skill_root)
+                    {
+                        let flat_candidate = skill_root.join(stripped);
+                        let flat_ok = if flat_candidate.exists() {
+                            fs::canonicalize(&flat_candidate)
+                                .map(|c| c != *canon_skill && c.starts_with(canon_skill))
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if !flat_ok {
+                            findings.push(AuditFinding {
+                                check: "memory_and_evals".to_string(),
+                                severity: AuditSeverity::Error,
+                                rel_path: "evals/evals.json".to_string(),
+                                message: format!(
+                                    "eval case `{}` target `{stripped}` missing or escapes flattened skill root",
+                                    case.id
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let errors = findings
+        .iter()
+        .filter(|f| f.severity == AuditSeverity::Error)
+        .count();
+    let warnings = findings
+        .iter()
+        .filter(|f| f.severity == AuditSeverity::Warn)
+        .count();
+    let pass = errors == 0 && (!strict || warnings == 0);
+
+    Ok(AuditReport {
+        bundle_dir: bundle_dir.to_path_buf(),
+        workflow_slug: slug,
+        manifest_updated,
+        errors,
+        warnings,
+        pass,
+        findings,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::host_port::{SkillsGvPaths, ToolProbe};
+    use std::time::Instant;
 
     fn empty_doctor() -> DoctorReport {
         DoctorReport {

@@ -267,3 +267,25 @@ fn skill_frontmatter_rejects_yaml12_escapes_multiline_scalars_and_double_wrapped
         "expected valid multiline read-only scalar to pass"
     );
 }
+
+#[test]
+fn builtin_packs_and_exported_config_defaults_match_v02() {
+    use workflow_creator::schema::{pack_metadata, ExportedConfig, BUILTIN_PACKS};
+
+    assert!(BUILTIN_PACKS.contains(&"web-localhost"));
+    assert!(BUILTIN_PACKS.contains(&"assisted-external"));
+    assert!(BUILTIN_PACKS.contains(&"roblox-vfx"));
+    assert!(BUILTIN_PACKS.contains(&"roblox-3d"));
+
+    let r3d = pack_metadata("roblox-3d");
+    assert!(r3d.visual);
+    assert_eq!(r3d.ttl_secs, 120);
+    assert!(!r3d.kill_on_cleanup);
+    assert_eq!(r3d.mutex_name, Some("roblox-studio"));
+    assert_eq!(r3d.compute_min_secs, 60);
+    assert_eq!(r3d.compute_max_secs, 210);
+
+    let cfg = ExportedConfig::default();
+    assert_eq!(cfg.memory_recall_max_tokens, 1400);
+    assert_eq!(cfg.memory_recall_top_k, 8);
+}

@@ -1,22 +1,27 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 
 use workflow_creator::eval::{run_stage0, run_stage1_with_options};
-use workflow_creator::export::{export_bundle, ExportError, ExportOptions};
+use workflow_creator::export::{audit_bundle, export_bundle_from, ExportError, ExportOptions};
 use workflow_creator::host_port::{compile_step, run_doctor, HostPortError};
 use workflow_creator::preview::{
-    allocate_ephemeral_port, capture_log_watermarks, reap_stale_lease, save_preview_state,
-    AdvisoryMutex, PreviewLifecycleState, PreviewStateRecord,
+    allocate_ephemeral_port, capture_log_watermarks, parse_launch_cmd, read_log_deltas,
+    reap_stale_lease, save_preview_state, scrub_secret_env_vars, wait_ready_probe_since,
+    write_lease, AdvisoryMutex, ContainedChild, PreviewLifecycleState, PreviewStateRecord,
 };
-use workflow_creator::review_ui::{run_headless_review, start_review_server, ReviewStatePayload};
+use workflow_creator::proc::{build_platform_command, run_command_with_timeout};
+use workflow_creator::review_ui::{
+    load_finalists, run_headless_review, start_review_server, ReviewStatePayload,
+};
 use workflow_creator::schema::{
-    resolve_os_appdata_dir, validate_spec, EvalsSpec, SchemaError, WorkflowSpec,
+    resolve_os_appdata_dir, validate_spec, EvalsSpec, PreviewLease, SchemaError, WorkflowSpec,
 };
-use workflow_creator::state::{is_valid_run_id, static_eta_prior, StateError};
+use workflow_creator::state::{is_valid_run_id, now_ms, run_dir, static_eta_prior, StateError};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -92,7 +97,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Prepare a live preview session: reap stale leases, check mutex, and capture log watermarks.
+    /// Prepare or run a live preview session: reap stale leases, check mutex, and capture log watermarks.
     Preview {
         #[arg(long)]
         spec: PathBuf,
@@ -100,6 +105,10 @@ enum Commands {
         run_id: String,
         #[arg(long, default_value = ".")]
         workdir: PathBuf,
+        #[arg(long)]
+        prepare_only: bool,
+        #[arg(long)]
+        duration_secs: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -112,11 +121,24 @@ enum Commands {
         #[arg(long)]
         target: PathBuf,
         #[arg(long)]
+        from_dir: Option<PathBuf>,
+        #[arg(long)]
         force: bool,
         #[arg(long)]
         update_scripts: bool,
         #[arg(long)]
         skip_external_scanners: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Audit an exported standalone workflow bundle (manifest, versions, hygiene, memory & evals).
+    Audit {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        fix_manifest: bool,
+        #[arg(long)]
+        strict: bool,
         #[arg(long)]
         json: bool,
     },
@@ -365,10 +387,11 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
                 return Ok(2);
             }
             let appdata = resolve_os_appdata_dir()?;
+            let finalists = load_finalists(&appdata, &run_id)?;
             let state = ReviewStatePayload {
                 run_id: run_id.clone(),
                 eta: static_eta_prior(&pack),
-                finalists: Vec::new(),
+                finalists,
                 diagnostic_enabled: true,
             };
             if headless {
@@ -418,6 +441,8 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
             spec,
             run_id,
             workdir,
+            prepare_only,
+            duration_secs,
             json,
         } => {
             if !is_valid_run_id(&run_id) {
@@ -444,18 +469,187 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
             let port = allocate_ephemeral_port()?;
             let watermarks =
                 capture_log_watermarks(&workdir, &parsed_spec.preview_profile.log_watch_globs)?;
-            let lifecycle = if parsed_spec.preview_profile.kill_on_cleanup {
+            if prepare_only {
+                let lifecycle = if parsed_spec.preview_profile.kill_on_cleanup {
+                    PreviewLifecycleState::Validated
+                } else {
+                    PreviewLifecycleState::AwaitingHumanObservation
+                };
+                let record = PreviewStateRecord {
+                    run_id: run_id.clone(),
+                    state: lifecycle,
+                    log_watermarks: watermarks,
+                    artifacts: Vec::new(),
+                };
+                let state_path = save_preview_state(&appdata, &record)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "run_id": run_id,
+                            "pack": parsed_spec.pack,
+                            "port": port,
+                            "prepare_only": true,
+                            "reaped_stale_lease": reaped,
+                            "state_path": state_path,
+                            "state": record.state,
+                            "watermarks_count": record.log_watermarks.len(),
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Preview prepared for {run_id} (pack={}, port={port}, watermarks={})",
+                        parsed_spec.pack,
+                        record.log_watermarks.len()
+                    );
+                }
+                return Ok(0);
+            }
+
+            let profile = &parsed_spec.preview_profile;
+            let (exe, args) = parse_launch_cmd(&profile.launch_cmd, port)?;
+            let mut child = ContainedChild::spawn(&exe, &args, &workdir, profile.kill_on_cleanup)?;
+            let pid = child.pid();
+            let ctime = child
+                .creation_time()
+                .unwrap_or_else(|| "unknown".to_string());
+            let lease = PreviewLease {
+                run_id: run_id.clone(),
+                pid,
+                process_creation_time: ctime,
+                port,
+                ttl_ms: profile.ttl_secs.saturating_mul(1000),
+                started_at_ms: now_ms(),
+            };
+            let lease_path = write_lease(&appdata, &lease)?;
+
+            let ttl = Duration::from_secs(profile.ttl_secs.max(1));
+            let mut probe_err: Option<String> = None;
+            let mut child_exited_early = false;
+            if profile.ready_probe.kind == "log_glob" {
+                let deadline = Instant::now() + ttl;
+                loop {
+                    if child.has_exited() {
+                        child_exited_early = true;
+                        let _ = read_log_deltas(&workdir, &profile.log_watch_globs, &watermarks)?;
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        probe_err = Some(format!(
+                            "ready probe `log_glob` timed out: {}",
+                            profile.log_watch_globs.join(", ")
+                        ));
+                        break;
+                    }
+                    let slice = remaining.min(Duration::from_millis(200));
+                    if wait_ready_probe_since(profile, &workdir, port, slice, Some(&watermarks))
+                        .await
+                        .is_ok()
+                    {
+                        break;
+                    }
+                }
+            } else if let Err(err) =
+                wait_ready_probe_since(profile, &workdir, port, ttl, Some(&watermarks)).await
+            {
+                probe_err = Some(err.to_string());
+            }
+
+            let out_dir = run_dir(&appdata, &run_id).join("preview-artifacts");
+            let mut capture_exit: Option<i32> = None;
+            let mut capture_error: Option<String> = None;
+            let mut artifacts = Vec::new();
+            if probe_err.is_none() {
+                if let Some(capture_template) = &profile.capture_cmd {
+                    fs::create_dir_all(&out_dir)?;
+                    let expanded = capture_template
+                        .replace("{port}", &port.to_string())
+                        .replace("{workdir}", &workdir.to_string_lossy())
+                        .replace("{out_dir}", &out_dir.to_string_lossy());
+                    match parse_launch_cmd(&expanded, port) {
+                        Ok((cap_exe, cap_args)) => {
+                            let scrubbed = scrub_secret_env_vars(std::env::vars());
+                            let mut cmd = build_platform_command(
+                                &cap_exe,
+                                &cap_args,
+                                Some(&workdir),
+                                Some(&scrubbed),
+                            );
+                            match run_command_with_timeout(&mut cmd, ttl) {
+                                Ok(out) => {
+                                    capture_exit = Some(out.status.code().unwrap_or(1));
+                                    if out.status.success() {
+                                        if let Ok(entries) = fs::read_dir(&out_dir) {
+                                            for entry in entries.flatten() {
+                                                if entry.path().is_file() {
+                                                    artifacts.push(
+                                                        entry
+                                                            .file_name()
+                                                            .to_string_lossy()
+                                                            .to_string(),
+                                                    );
+                                                }
+                                            }
+                                            artifacts.sort();
+                                        }
+                                    } else {
+                                        capture_error = Some(format!(
+                                            "capture_cmd exited with code {}",
+                                            out.status.code().unwrap_or(1)
+                                        ));
+                                    }
+                                }
+                                Err(err) => {
+                                    capture_error = Some(err);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            capture_error = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+
+            if let Some(secs) = duration_secs {
+                if secs > 0 && !child_exited_early {
+                    tokio::time::sleep(Duration::from_secs(secs)).await;
+                }
+            }
+
+            let log_deltas = read_log_deltas(&workdir, &profile.log_watch_globs, &watermarks)?;
+
+            let lifecycle = if probe_err.is_some() {
+                if profile.kill_on_cleanup {
+                    PreviewLifecycleState::CleanedUp
+                } else {
+                    PreviewLifecycleState::AwaitingHumanObservation
+                }
+            } else if !artifacts.is_empty() || capture_exit == Some(0) {
+                PreviewLifecycleState::Captured
+            } else if profile.kill_on_cleanup {
                 PreviewLifecycleState::Validated
             } else {
                 PreviewLifecycleState::AwaitingHumanObservation
             };
+
             let record = PreviewStateRecord {
                 run_id: run_id.clone(),
                 state: lifecycle,
                 log_watermarks: watermarks,
-                artifacts: Vec::new(),
+                artifacts,
             };
             let state_path = save_preview_state(&appdata, &record)?;
+
+            let lease_kept = if profile.kill_on_cleanup {
+                child.terminate();
+                let _ = fs::remove_file(&lease_path);
+                false
+            } else {
+                true
+            };
+
             if json {
                 println!(
                     "{}",
@@ -463,18 +657,27 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
                         "run_id": run_id,
                         "pack": parsed_spec.pack,
                         "port": port,
+                        "pid": pid,
                         "reaped_stale_lease": reaped,
+                        "lease_kept": lease_kept,
+                        "child_exited_early": child_exited_early,
+                        "probe_error": probe_err,
+                        "capture_exit": capture_exit,
+                        "capture_error": capture_error,
                         "state_path": state_path,
                         "state": record.state,
-                        "watermarks_count": record.log_watermarks.len(),
+                        "artifacts": record.artifacts,
+                        "log_deltas": log_deltas,
                     }))?
                 );
             } else {
                 println!(
-                    "Preview prepared for {run_id} (pack={}, port={port}, watermarks={})",
-                    parsed_spec.pack,
-                    record.log_watermarks.len()
+                    "Preview finished for {run_id} (pack={}, port={port}, pid={pid}, state={:?}, lease_kept={lease_kept})",
+                    parsed_spec.pack, record.state
                 );
+            }
+            if probe_err.is_some() || capture_error.is_some() {
+                return Ok(1);
             }
             Ok(0)
         }
@@ -482,6 +685,7 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
             spec,
             run_id,
             target,
+            from_dir,
             force,
             update_scripts,
             skip_external_scanners,
@@ -491,6 +695,19 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
                 eprintln!("invalid run_id: {run_id}");
                 return Ok(2);
             }
+            if update_scripts && from_dir.is_some() {
+                eprintln!("--from-dir cannot be combined with --update-scripts");
+                return Ok(2);
+            }
+            if let Some(ref src) = from_dir {
+                if !src.is_dir() {
+                    eprintln!(
+                        "--from-dir does not exist or is not a directory: {}",
+                        src.display()
+                    );
+                    return Ok(2);
+                }
+            }
             let opts = ExportOptions {
                 spec_path: spec,
                 run_id,
@@ -499,7 +716,7 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
                 update_scripts,
                 run_external_scanners: !skip_external_scanners,
             };
-            match export_bundle(&opts) {
+            match export_bundle_from(&opts, from_dir.as_deref()) {
                 Ok(res) => {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&res)?);
@@ -519,6 +736,17 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
                 }
                 Err(ExportError::Schema(err)) => {
                     eprintln!("schema error: {err}");
+                    Ok(2)
+                }
+                Err(ExportError::InvalidBundle(path)) => {
+                    eprintln!(
+                        "bundle directory missing or lacks plugin.json: {}",
+                        path.display()
+                    );
+                    Ok(2)
+                }
+                Err(ExportError::InvalidSourceDir(path)) => {
+                    eprintln!("invalid source directory: {}", path.display());
                     Ok(2)
                 }
                 Err(ExportError::SecurityBlocked(findings)) => {
@@ -541,6 +769,42 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
                 Err(err) => Err(err.into()),
             }
         }
+        Commands::Audit {
+            bundle,
+            fix_manifest,
+            strict,
+            json,
+        } => match audit_bundle(&bundle, fix_manifest, strict) {
+            Ok(report) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Audit {}: {} ({} error(s), {} warning(s), manifest_updated={})",
+                        report.workflow_slug,
+                        if report.pass { "PASS" } else { "FAIL" },
+                        report.errors,
+                        report.warnings,
+                        report.manifest_updated
+                    );
+                    for f in &report.findings {
+                        println!(
+                            "  [{:?}] ({}) {}: {}",
+                            f.severity, f.check, f.rel_path, f.message
+                        );
+                    }
+                }
+                Ok(if report.pass { 0 } else { 1 })
+            }
+            Err(ExportError::InvalidBundle(path)) => {
+                eprintln!(
+                    "bundle directory missing or lacks plugin.json: {}",
+                    path.display()
+                );
+                Ok(2)
+            }
+            Err(err) => Err(err.into()),
+        },
     }
 }
 

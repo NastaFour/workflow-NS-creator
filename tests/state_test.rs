@@ -120,6 +120,12 @@ fn static_eta_priors_match_packs() {
     assert_eq!(static_eta_prior("web-localhost").compute_min_secs, 25);
     assert_eq!(static_eta_prior("assisted-external").compute_max_secs, 45);
     assert_eq!(static_eta_prior("roblox-vfx").compute_max_secs, 180);
+    assert_eq!(static_eta_prior("roblox-3d").compute_min_secs, 60);
+    assert_eq!(static_eta_prior("roblox-3d").compute_max_secs, 210);
+    assert_eq!(
+        static_eta_prior("roblox-3d").expected_checkpoints,
+        "1-2 HITL checkpoints"
+    );
     assert_eq!(static_eta_prior("custom-cli").compute_min_secs, 10);
 }
 

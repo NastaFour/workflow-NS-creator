@@ -11,6 +11,11 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::proc::write_file_atomic;
+#[cfg(windows)]
+use crate::proc::{
+    encode_windows_cmd_batch_cmdline, encode_windows_cmdline, resolve_windows_batch_target,
+};
 use crate::schema::{PreviewLease, PreviewProfile};
 use crate::state::{is_valid_run_id, now_ms, run_dir, StateError};
 
@@ -682,6 +687,26 @@ impl ContainedChild {
         }
     }
 
+    pub fn has_exited(&mut self) -> bool {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            if self.terminated || self.process_handle == 0 {
+                return true;
+            }
+            // SAFETY: `self.process_handle` is a valid live handle owned by this struct.
+            unsafe { WaitForSingleObject(self.process_handle as HANDLE, 0) != WAIT_TIMEOUT }
+        }
+        #[cfg(not(windows))]
+        {
+            if self.terminated {
+                return true;
+            }
+            matches!(self.child.try_wait(), Ok(Some(_)))
+        }
+    }
+
     #[cfg(not(windows))]
     pub fn child_mut(&mut self) -> &mut Child {
         &mut self.child
@@ -854,120 +879,6 @@ impl Drop for ProcThreadAttributeListGuard {
 }
 
 #[cfg(windows)]
-fn resolve_windows_batch_target(
-    exe: &str,
-    workdir: &Path,
-    env_vars: &[(String, String)],
-) -> Option<PathBuf> {
-    let lower = exe.to_ascii_lowercase();
-    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-        return Some(PathBuf::from(exe));
-    }
-    if Path::new(exe).extension().is_some() || exe.contains('/') || exe.contains('\\') {
-        return None;
-    }
-
-    let mut search_dirs = Vec::new();
-    search_dirs.push(workdir.to_path_buf());
-    if let Some((_, path_val)) = env_vars
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-    {
-        for dir in std::env::split_paths(path_val) {
-            if !dir.as_os_str().is_empty() {
-                search_dirs.push(dir);
-            }
-        }
-    }
-
-    for dir in search_dirs {
-        if dir.join(format!("{exe}.exe")).is_file() || dir.join(format!("{exe}.com")).is_file() {
-            return None;
-        }
-        let cmd_candidate = dir.join(format!("{exe}.cmd"));
-        if cmd_candidate.is_file() {
-            return Some(cmd_candidate);
-        }
-        let bat_candidate = dir.join(format!("{exe}.bat"));
-        if bat_candidate.is_file() {
-            return Some(bat_candidate);
-        }
-    }
-    None
-}
-
-#[cfg(windows)]
-fn append_windows_cmd_batch_arg(out: &mut String, arg: &str) {
-    let needs_quotes = arg.is_empty()
-        || arg.chars().any(|c| {
-            matches!(
-                c,
-                ' ' | '\t'
-                    | '"'
-                    | '&'
-                    | '|'
-                    | '<'
-                    | '>'
-                    | '^'
-                    | '('
-                    | ')'
-                    | ';'
-                    | ','
-                    | '='
-                    | '%'
-                    | '!'
-            )
-        });
-    if !needs_quotes {
-        out.push_str(arg);
-        return;
-    }
-    out.push('"');
-    let mut backslashes = 0usize;
-    for ch in arg.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-        } else if ch == '"' {
-            for _ in 0..(backslashes * 2 + 1) {
-                out.push('\\');
-            }
-            out.push('"');
-            backslashes = 0;
-        } else {
-            for _ in 0..backslashes {
-                out.push('\\');
-            }
-            backslashes = 0;
-            out.push(ch);
-        }
-    }
-    for _ in 0..(backslashes * 2) {
-        out.push('\\');
-    }
-    out.push('"');
-}
-
-#[cfg(windows)]
-fn encode_windows_cmd_batch_cmdline(comspec: &str, batch_path: &Path, args: &[String]) -> Vec<u16> {
-    let mut inner = String::new();
-    let batch_str = batch_path.to_string_lossy();
-    append_windows_cmd_batch_arg(&mut inner, &batch_str);
-    for arg in args {
-        inner.push(' ');
-        append_windows_cmd_batch_arg(&mut inner, arg);
-    }
-
-    let mut cmd = String::new();
-    append_windows_cmdline_arg(&mut cmd, comspec);
-    cmd.push_str(" /d /s /c \"");
-    cmd.push_str(&inner);
-    cmd.push('"');
-    let mut wide: Vec<u16> = cmd.encode_utf16().collect();
-    wide.push(0);
-    wide
-}
-
-#[cfg(windows)]
 struct InheritableStdHandles {
     stdin: isize,
     stdout: isize,
@@ -1024,51 +935,6 @@ fn open_inheritable_nul_handles() -> Result<InheritableStdHandles, PreviewError>
     }
 
     Ok(handles)
-}
-
-#[cfg(windows)]
-fn append_windows_cmdline_arg(out: &mut String, arg: &str) {
-    let needs_quotes = arg.is_empty() || arg.chars().any(|c| c == ' ' || c == '\t' || c == '"');
-    if !needs_quotes {
-        out.push_str(arg);
-        return;
-    }
-    out.push('"');
-    let mut backslashes = 0usize;
-    for ch in arg.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-        } else if ch == '"' {
-            for _ in 0..(backslashes * 2 + 1) {
-                out.push('\\');
-            }
-            out.push('"');
-            backslashes = 0;
-        } else {
-            for _ in 0..backslashes {
-                out.push('\\');
-            }
-            backslashes = 0;
-            out.push(ch);
-        }
-    }
-    for _ in 0..(backslashes * 2) {
-        out.push('\\');
-    }
-    out.push('"');
-}
-
-#[cfg(windows)]
-fn encode_windows_cmdline(exe: &str, args: &[String]) -> Vec<u16> {
-    let mut cmd = String::new();
-    append_windows_cmdline_arg(&mut cmd, exe);
-    for arg in args {
-        cmd.push(' ');
-        append_windows_cmdline_arg(&mut cmd, arg);
-    }
-    let mut wide: Vec<u16> = cmd.encode_utf16().collect();
-    wide.push(0);
-    wide
 }
 
 #[cfg(windows)]
@@ -1142,9 +1008,8 @@ pub fn write_lease(appdata_dir: &Path, lease: &PreviewLease) -> Result<PathBuf, 
     let dir = run_dir(appdata_dir, &lease.run_id);
     fs::create_dir_all(&dir)?;
     let path = dir.join(".preview-lease.json");
-    let tmp = dir.join(format!(".preview-lease.{}.tmp", now_ms()));
-    fs::write(&tmp, serde_json::to_string_pretty(lease)? + "\n")?;
-    fs::rename(&tmp, &path)?;
+    let body = serde_json::to_string_pretty(lease)? + "\n";
+    write_file_atomic(&path, body.as_bytes())?;
     Ok(path)
 }
 
@@ -1517,17 +1382,17 @@ pub fn save_preview_state(
     let dir = run_dir(appdata_dir, &record.run_id);
     fs::create_dir_all(&dir)?;
     let path = dir.join("preview-state.json");
-    let tmp = dir.join(format!("preview-state.{}.tmp", now_ms()));
-    fs::write(&tmp, serde_json::to_string_pretty(record)? + "\n")?;
-    fs::rename(&tmp, &path)?;
+    let body = serde_json::to_string_pretty(record)? + "\n";
+    write_file_atomic(&path, body.as_bytes())?;
     Ok(path)
 }
 
-pub async fn wait_ready_probe(
+pub async fn wait_ready_probe_since(
     profile: &PreviewProfile,
     workdir: &Path,
     port: u16,
     timeout: Duration,
+    watermarks: Option<&BTreeMap<String, LogWatermark>>,
 ) -> Result<(), PreviewError> {
     let deadline = Instant::now() + timeout;
     match profile.ready_probe.kind.as_str() {
@@ -1574,10 +1439,17 @@ pub async fn wait_ready_probe(
             }
             let matcher = build_globset(&profile.log_watch_globs)?;
             while Instant::now() < deadline {
-                let mut matched = Vec::new();
-                collect_matching_files(workdir, workdir, &matcher, &mut matched)?;
-                if !matched.is_empty() {
-                    return Ok(());
+                if let Some(wm) = watermarks {
+                    let deltas = read_log_deltas(workdir, &profile.log_watch_globs, wm)?;
+                    if deltas.values().any(|s| !s.is_empty()) {
+                        return Ok(());
+                    }
+                } else {
+                    let mut matched = Vec::new();
+                    collect_matching_files(workdir, workdir, &matcher, &mut matched)?;
+                    if !matched.is_empty() {
+                        return Ok(());
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
@@ -1590,6 +1462,15 @@ pub async fn wait_ready_probe(
             "unsupported ready_probe kind `{other}`"
         ))),
     }
+}
+
+pub async fn wait_ready_probe(
+    profile: &PreviewProfile,
+    workdir: &Path,
+    port: u16,
+    timeout: Duration,
+) -> Result<(), PreviewError> {
+    wait_ready_probe_since(profile, workdir, port, timeout, None).await
 }
 
 #[cfg(test)]

@@ -1,14 +1,15 @@
 use std::fs;
 use std::path::Path;
-use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::export::{scan_bundle_static, ExportError, SecurityFinding};
+use crate::proc::{
+    build_platform_command, is_safe_relative_path, run_command_with_timeout, sha256_hex,
+};
 use crate::schema::{EvalCase, EvalsSpec, EvaluationReport, FinalistCard, FloorThresholds};
 
 #[derive(Debug, Error)]
@@ -74,12 +75,6 @@ pub fn run_stage0(candidate_dir: &Path, expected_slug: &str) -> Result<Stage0Res
     })
 }
 
-fn sha256_hex(input: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    hex::encode(hasher.finalize())
-}
-
 fn get_by_dot_path<'a>(root: &'a Value, dot_path: &str) -> Option<&'a Value> {
     let mut cur = root;
     for part in dot_path.split('.').filter(|s| !s.is_empty()) {
@@ -139,22 +134,16 @@ fn pattern_present_in_text(text: &str, pattern: &str) -> bool {
 }
 
 fn resolve_confined_target(workdir: &Path, target: &str) -> Result<std::path::PathBuf, String> {
-    if target.is_empty()
-        || target.starts_with('/')
-        || target.starts_with('\\')
-        || target.contains(':')
-        || target.contains('\0')
-        || target.split(['/', '\\']).any(|seg| seg == "..")
-    {
+    if !is_safe_relative_path(target) {
         return Err(format!("unsafe target path: {target}"));
     }
-    let joined = workdir.join(target);
+    let joined = workdir.join(target.trim());
     if joined.exists() {
         let canon_root =
             fs::canonicalize(workdir).map_err(|e| format!("cannot canonicalize workdir: {e}"))?;
         let canon_target =
             fs::canonicalize(&joined).map_err(|e| format!("cannot canonicalize target: {e}"))?;
-        if !canon_target.starts_with(&canon_root) {
+        if canon_target == canon_root || !canon_target.starts_with(&canon_root) {
             return Err(format!("target escapes workdir: {target}"));
         }
         return Ok(canon_target);
@@ -283,13 +272,11 @@ fn evaluate_case(case: &EvalCase, workdir: &Path, allow_exec: bool) -> Stage1Cas
                     detail: "invalid or empty cmd".to_string(),
                 };
             };
-            match Command::new(&cmd.0)
-                .args(&cmd.1)
-                .current_dir(workdir)
-                .env_clear()
-                .envs(crate::preview::scrub_secret_env_vars(std::env::vars()))
-                .output()
-            {
+            let scrubbed = crate::preview::scrub_secret_env_vars(std::env::vars());
+            let mut command =
+                build_platform_command(&cmd.0, &cmd.1, Some(workdir), Some(&scrubbed));
+            let timeout = Duration::from_secs(case.timeout_secs.max(1));
+            match run_command_with_timeout(&mut command, timeout) {
                 Ok(out) if out.status.success() => Stage1CaseResult {
                     id: case.id.clone(),
                     kind: case.kind.clone(),
@@ -306,7 +293,7 @@ fn evaluate_case(case: &EvalCase, workdir: &Path, allow_exec: bool) -> Stage1Cas
                     id: case.id.clone(),
                     kind: case.kind.clone(),
                     pass: false,
-                    detail: err.to_string(),
+                    detail: err,
                 },
             }
         }
@@ -345,7 +332,7 @@ pub fn run_stage1_with_options(
     let error_fingerprint = if pass {
         None
     } else if total == 0 {
-        Some(sha256_hex("empty_evals"))
+        Some(sha256_hex(b"empty_evals"))
     } else {
         let mut failed_lines: Vec<String> = results
             .iter()
@@ -353,7 +340,7 @@ pub fn run_stage1_with_options(
             .map(|r| format!("{}:{}", r.id, r.detail))
             .collect();
         failed_lines.sort();
-        Some(sha256_hex(&failed_lines.join("\n")))
+        Some(sha256_hex(failed_lines.join("\n").as_bytes()))
     };
 
     let stalled = match (&error_fingerprint, previous_fingerprint) {

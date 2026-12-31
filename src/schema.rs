@@ -20,6 +20,98 @@ pub const ALLOWED_ANTIGRAVITY_KEYS: &[&str] = &[
 
 pub const ALLOWED_LOGO_EXTS: &[&str] = &[".png", ".svg", ".jpg", ".jpeg", ".webp"];
 
+pub const BUILTIN_PACKS: &[&str] = &[
+    "web-localhost",
+    "assisted-external",
+    "roblox-vfx",
+    "roblox-3d",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PackMetadata {
+    pub visual: bool,
+    pub launch_cmd: &'static str,
+    pub ready_probe_kind: &'static str,
+    pub ready_probe_url: Option<&'static str>,
+    pub ttl_secs: u64,
+    pub kill_on_cleanup: bool,
+    pub log_watch_globs: &'static [&'static str],
+    pub mutex_name: Option<&'static str>,
+    pub compute_min_secs: u64,
+    pub compute_max_secs: u64,
+    pub expected_checkpoints: &'static str,
+}
+
+pub fn pack_metadata(pack: &str) -> PackMetadata {
+    match pack {
+        "web-localhost" => PackMetadata {
+            visual: true,
+            launch_cmd: "npm run dev -- --port {port}",
+            ready_probe_kind: "http_get",
+            ready_probe_url: Some("http://127.0.0.1:{port}/"),
+            ttl_secs: 45,
+            kill_on_cleanup: true,
+            log_watch_globs: &[],
+            mutex_name: None,
+            compute_min_secs: 25,
+            compute_max_secs: 90,
+            expected_checkpoints: "1-2 HITL checkpoints",
+        },
+        "assisted-external" => PackMetadata {
+            visual: true,
+            launch_cmd: "echo staged-for-external-engine",
+            ready_probe_kind: "log_glob",
+            ready_probe_url: None,
+            ttl_secs: 60,
+            kill_on_cleanup: false,
+            log_watch_globs: &["Editor.log", "Saved/Logs/*.log"],
+            mutex_name: None,
+            compute_min_secs: 15,
+            compute_max_secs: 45,
+            expected_checkpoints: "user observation turnaround",
+        },
+        "roblox-vfx" => PackMetadata {
+            visual: true,
+            launch_cmd: "echo roblox-studio-ready",
+            ready_probe_kind: "log_glob",
+            ready_probe_url: None,
+            ttl_secs: 90,
+            kill_on_cleanup: false,
+            log_watch_globs: &["logs/*.log"],
+            mutex_name: Some("roblox-studio"),
+            compute_min_secs: 45,
+            compute_max_secs: 180,
+            expected_checkpoints: "1-2 HITL checkpoints",
+        },
+        "roblox-3d" => PackMetadata {
+            visual: true,
+            launch_cmd: "echo roblox-studio-3d-ready",
+            ready_probe_kind: "log_glob",
+            ready_probe_url: None,
+            ttl_secs: 120,
+            kill_on_cleanup: false,
+            log_watch_globs: &["logs/*.log"],
+            mutex_name: Some("roblox-studio"),
+            compute_min_secs: 60,
+            compute_max_secs: 210,
+            expected_checkpoints: "1-2 HITL checkpoints",
+        },
+        _ => PackMetadata {
+            visual: true,
+            launch_cmd: "npm run dev -- --port {port}",
+            ready_probe_kind: "http_get",
+            ready_probe_url: Some("http://127.0.0.1:{port}/"),
+            ttl_secs: 45,
+            kill_on_cleanup: true,
+            log_watch_globs: &[],
+            mutex_name: None,
+            compute_min_secs: 10,
+            compute_max_secs: 30,
+            expected_checkpoints: "1 HITL checkpoint",
+        },
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum SchemaError {
     #[error("invalid slug `{0}`: must be non-empty lowercase kebab-case")]
@@ -52,45 +144,17 @@ pub struct WorkflowSpec {
 
 impl WorkflowSpec {
     pub fn sample(slug: &str, pack: &str, export_target_dir: &str) -> Self {
-        let (visual, launch_cmd, ready_probe, ttl_secs, kill_on_cleanup, log_watch_globs, mutex) =
-            match pack {
-                "roblox-vfx" => (
-                    true,
-                    "echo roblox-studio-ready".to_string(),
-                    ReadyProbe {
-                        kind: "log_glob".to_string(),
-                        url: None,
-                    },
-                    90,
-                    false,
-                    vec!["logs/*.log".to_string()],
-                    Some("roblox-studio".to_string()),
-                ),
-                "assisted-external" => (
-                    true,
-                    "echo staged-for-external-engine".to_string(),
-                    ReadyProbe {
-                        kind: "log_glob".to_string(),
-                        url: None,
-                    },
-                    60,
-                    false,
-                    vec!["Editor.log".to_string(), "Saved/Logs/*.log".to_string()],
-                    None,
-                ),
-                _ => (
-                    true,
-                    "npm run dev -- --port {port}".to_string(),
-                    ReadyProbe {
-                        kind: "http_get".to_string(),
-                        url: Some("http://127.0.0.1:{port}/".to_string()),
-                    },
-                    45,
-                    true,
-                    vec![],
-                    None,
-                ),
-            };
+        let meta = pack_metadata(pack);
+        let ready_probe = ReadyProbe {
+            kind: meta.ready_probe_kind.to_string(),
+            url: meta.ready_probe_url.map(str::to_string),
+        };
+        let log_watch_globs = meta
+            .log_watch_globs
+            .iter()
+            .map(|g| (*g).to_string())
+            .collect();
+        let mutex = meta.mutex_name.map(str::to_string);
 
         let display_name = slug
             .split('-')
@@ -108,14 +172,14 @@ impl WorkflowSpec {
             spec_version: "1.0".to_string(),
             workflow_slug: slug.to_string(),
             display_name,
-            visual,
+            visual: meta.visual,
             pack: pack.to_string(),
             preview_profile: PreviewProfile {
-                launch_cmd,
+                launch_cmd: meta.launch_cmd.to_string(),
                 ready_probe,
                 capture_cmd: None,
-                ttl_secs,
-                kill_on_cleanup,
+                ttl_secs: meta.ttl_secs,
+                kill_on_cleanup: meta.kill_on_cleanup,
                 log_watch_globs,
                 mutex_name: mutex,
             },
@@ -234,8 +298,8 @@ impl Default for ExportedConfig {
             schema_version: "1.0".to_string(),
             variance_level: 0.35,
             freeze_learning: false,
-            memory_recall_max_tokens: 800,
-            memory_recall_top_k: 3,
+            memory_recall_max_tokens: 1400,
+            memory_recall_top_k: 8,
             personal_memory_enabled: true,
             research_prompt_shield: true,
             verify_cmd: None,

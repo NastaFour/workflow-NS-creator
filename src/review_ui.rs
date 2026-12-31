@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 
+use crate::proc::{detect_unsafe_text, is_safe_relative_path, sha256_hex, write_file_atomic};
 use crate::schema::{FeedbackSubmission, FinalistCard};
 use crate::state::{
     append_event, is_valid_run_id, now_ms, run_dir, EventEntry, StateError, StaticEtaPrior,
@@ -32,6 +34,17 @@ pub enum ReviewUiError {
     Json(#[from] serde_json::Error),
     #[error("state error: {0}")]
     State(#[from] StateError),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovedRuleSeed {
+    pub schema_version: String,
+    pub topic_key: String,
+    pub title: String,
+    pub r#type: String,
+    pub layer: String,
+    pub content: String,
+    pub updated_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,24 +152,11 @@ fn authorize_header_or_query(
     }
 }
 
-fn is_valid_candidate_id(id: &str) -> bool {
+pub(crate) fn is_valid_candidate_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
-fn is_safe_relative_path(rel: &str) -> bool {
-    if rel.is_empty()
-        || rel.starts_with('/')
-        || rel.starts_with('\\')
-        || rel.contains(':')
-        || rel.contains('\0')
-    {
-        return false;
-    }
-    rel.split(['/', '\\'])
-        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
 fn guess_content_type(path: &Path) -> &'static str {
@@ -294,9 +294,32 @@ fn persist_feedback(
     let dir = run_dir(appdata_dir, run_id);
     fs::create_dir_all(&dir)?;
     let path = dir.join("feedback.json");
-    let tmp = dir.join(format!("feedback.{}.tmp", now_ms()));
-    fs::write(&tmp, serde_json::to_string_pretty(submission)? + "\n")?;
-    fs::rename(&tmp, &path)?;
+    let body = serde_json::to_string_pretty(submission)? + "\n";
+    write_file_atomic(&path, body.as_bytes())?;
+
+    if submission.feedback_scope == "workflow_rule" && !submission.notes.trim().is_empty() {
+        let trimmed = submission.notes.trim();
+        let digest = sha256_hex(trimmed.as_bytes());
+        let short_hash = &digest[..12.min(digest.len())];
+        let title_line = trimmed.lines().next().unwrap_or("Approved workflow rule");
+        let title: String = title_line.chars().take(80).collect();
+        let seed = ApprovedRuleSeed {
+            schema_version: "1.0".to_string(),
+            topic_key: format!("workflow-rule/{run_id}/{short_hash}"),
+            title,
+            r#type: "pattern".to_string(),
+            layer: "floor_invariant".to_string(),
+            content: trimmed.to_string(),
+            updated_at_ms: now_ms(),
+        };
+        let rules_path = dir.join("approved-rules.jsonl");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(rules_path)?;
+        let line = serde_json::to_string(&seed)?;
+        writeln!(file, "{line}")?;
+    }
 
     append_event(
         appdata_dir,
@@ -317,12 +340,31 @@ fn persist_feedback(
     Ok(path)
 }
 
+pub fn load_finalists(
+    appdata_dir: &Path,
+    run_id: &str,
+) -> Result<Vec<FinalistCard>, ReviewUiError> {
+    if !is_valid_run_id(run_id) {
+        return Err(ReviewUiError::State(StateError::InvalidRunId(
+            run_id.to_string(),
+        )));
+    }
+    let path = run_dir(appdata_dir, run_id).join("finalists.json");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
 fn validate_feedback(sub: &FeedbackSubmission) -> bool {
     !sub.winner_id.trim().is_empty()
         && matches!(
             sub.feedback_scope.as_str(),
             "exemplar_tweak" | "workflow_rule"
         )
+        && detect_unsafe_text(&sub.winner_id).is_none()
+        && detect_unsafe_text(&sub.notes).is_none()
 }
 
 async fn handle_feedback(
@@ -420,10 +462,8 @@ pub fn run_headless_review(
     }
     let dir = run_dir(appdata_dir, &state.run_id);
     fs::create_dir_all(&dir)?;
-    fs::write(
-        dir.join("review-state.json"),
-        serde_json::to_string_pretty(state)? + "\n",
-    )?;
+    let body = serde_json::to_string_pretty(state)? + "\n";
+    write_file_atomic(&dir.join("review-state.json"), body.as_bytes())?;
     let Some(file) = feedback_file else {
         return Ok(None);
     };

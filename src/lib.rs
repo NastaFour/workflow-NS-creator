@@ -9,10 +9,13 @@
 //! - [`review_ui`]: Local `127.0.0.1` `axum` Review Studio with Host/token/path-traversal guards.
 //! - [`preview`]: Generic `PreviewProfile` runner with OS process-tree containment, secret scrubbing, log watermarks, and advisory mutex.
 
+//! - [`proc`]: Shared process containment, atomic writes, path confinement, hashing, and text screening.
+
 pub mod eval;
 pub mod export;
 pub mod host_port;
 pub mod preview;
+pub mod proc;
 pub mod review_ui;
 pub mod schema;
 pub mod state;

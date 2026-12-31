@@ -518,3 +518,145 @@ fn cli_eval_stage1_runs_stage0_first_and_gates_allow_exec() -> Result<(), Box<dy
         .code(0);
     Ok(())
 }
+
+#[test]
+fn eval_command_exit_zero_timeout_and_dot_path_confinement(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::time::{Duration, Instant};
+    use workflow_creator::eval::run_stage1_with_options;
+
+    let temp = tempfile::tempdir()?;
+
+    // Reject dot-only and leading-whitespace absolute paths.
+    let dot_evals = EvalsSpec {
+        schema_version: "1.0".to_string(),
+        cases: [".", "./", ".\\", "./.\\", " /etc/passwd"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, target)| EvalCase {
+                id: format!("unsafe_{i}"),
+                kind: "file_exists".to_string(),
+                target: Some(target.to_string()),
+                pattern: None,
+                expected: None,
+                cmd: None,
+                timeout_secs: 5,
+            })
+            .collect(),
+    };
+    let dot_res = run_stage1(&dot_evals, temp.path(), None, false);
+    assert!(!dot_res.pass);
+    assert_eq!(dot_res.passed, 0);
+    for r in &dot_res.results {
+        assert!(
+            r.detail.contains("unsafe target path"),
+            "expected unsafe target path for {}, got {}",
+            r.id,
+            r.detail
+        );
+    }
+
+    // Timeout kills hanging command_exit_zero process promptly.
+    let hang_evals = EvalsSpec {
+        schema_version: "1.0".to_string(),
+        cases: vec![EvalCase {
+            id: "hang_cmd".to_string(),
+            kind: "command_exit_zero".to_string(),
+            target: None,
+            pattern: None,
+            expected: None,
+            cmd: Some(json!(["node", "-e", "setTimeout(()=>{}, 15000)"])),
+            timeout_secs: 1,
+        }],
+    };
+    let started = Instant::now();
+    let hang_res = run_stage1_with_options(&hang_evals, temp.path(), None, false, true);
+    let elapsed = started.elapsed();
+    assert!(!hang_res.pass);
+    assert!(
+        hang_res.results[0].detail.contains("timed out"),
+        "expected timeout detail, got {}",
+        hang_res.results[0].detail
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "expected prompt termination after timeout, took {elapsed:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn compile_step_stagnation_breaker_and_terminal_idempotency(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let mut spec = WorkflowSpec::sample("stag-flow", "web-localhost", "./out");
+    spec.breakers.stagnation_rounds = 2;
+
+    // 1. Start run -> yield ResearchScan
+    let _ = compile_step(temp.path(), &spec, "stag-reset", None)?;
+    // 2. First stalled resume -> consecutive_stagnant_rounds = 1
+    let _ = compile_step(
+        temp.path(),
+        &spec,
+        "stag-reset",
+        Some(json!({ "stalled": true })),
+    )?;
+    let st1 = load_run_state(temp.path(), "stag-reset")?;
+    assert_eq!(st1.consecutive_stagnant_rounds, 1);
+    // 3. Recovery resume -> resets to 0
+    let _ = compile_step(
+        temp.path(),
+        &spec,
+        "stag-reset",
+        Some(json!({ "stalled": false })),
+    )?;
+    let st2 = load_run_state(temp.path(), "stag-reset")?;
+    assert_eq!(st2.consecutive_stagnant_rounds, 0);
+
+    // Trigger stagnation breaker on 2 consecutive stalled resumes.
+    let _ = compile_step(temp.path(), &spec, "stag-trip", None)?;
+    let _ = compile_step(
+        temp.path(),
+        &spec,
+        "stag-trip",
+        Some(json!({ "stalled": true })),
+    )?;
+    let trip = compile_step(
+        temp.path(),
+        &spec,
+        "stag-trip",
+        Some(json!({ "stalled": true })),
+    );
+    assert!(matches!(
+        trip,
+        Err(HostPortError::CircuitBreaker(RunStatus::Stagnated))
+    ));
+
+    // Terminal ReadyToExport is idempotent and does not mutate cursor.
+    let ready_state = RunState {
+        run_id: "ready-idem".to_string(),
+        workflow_slug: spec.workflow_slug.clone(),
+        status: RunStatus::ReadyToExport,
+        current_iter: 2,
+        budget_tokens_used: 123,
+        nano_research_calls: 0,
+        nano_asset_calls: 0,
+        consecutive_stagnant_rounds: 0,
+        updated_at_ms: now_ms(),
+    };
+    workflow_creator::state::save_run_state(temp.path(), &ready_state)?;
+    let done_env = compile_step(
+        temp.path(),
+        &spec,
+        "ready-idem",
+        Some(json!({ "stalled": true })),
+    )?;
+    assert_eq!(done_env.status, "done");
+    assert_eq!(done_env.next_action, Some(NextAction::ReadyToExport));
+    assert_eq!(done_env.iter, 2);
+    assert!(!temp
+        .path()
+        .join("WorkflowCreator/runs/ready-idem/compile-cursor.json")
+        .exists());
+    Ok(())
+}

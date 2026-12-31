@@ -29,6 +29,11 @@ fn all_three_domain_packs_export_cleanly_and_support_far_transfer(
             "packs/roblox-vfx/sample.spec.json",
             "roblox-vfx-studio",
         ),
+        (
+            "roblox-3d",
+            "packs/roblox-3d/sample.spec.json",
+            "roblox-3d-foundry",
+        ),
     ];
 
     for (pack, spec_rel, slug) in specs {
@@ -136,6 +141,45 @@ fn all_three_domain_packs_export_cleanly_and_support_far_transfer(
                 r.get("topic_key").and_then(Value::as_str)
                     == Some("workflow/roblox-vfx-studio/black-hole-motif")
             }));
+        }
+
+        if pack == "roblox-3d" {
+            let rbx3d_script = skill_dir.join("scripts/_kernel/check-roblox-3d-floors.mjs");
+            assert!(
+                rbx3d_script.is_file(),
+                "missing check-roblox-3d-floors.mjs in roblox-3d export"
+            );
+
+            let save_floor = Command::new("node")
+                .arg(&memory_script)
+                .args([
+                    "save",
+                    "--topic-key",
+                    "workflow/roblox-3d-foundry/stud-scale",
+                    "--title",
+                    "Stud scale parity",
+                    "--layer",
+                    "floor_invariant",
+                    "--content",
+                    "What: Keep Roblox scale at 0.28 meters per stud.",
+                ])
+                .env("WC_APPDATA_DIR", &appdata)
+                .env("WC_MEMORY_LOCAL_ONLY", "1")
+                .output()?;
+            assert!(save_floor.status.success());
+
+            let audit = workflow_creator::export::audit_bundle(&res.export_path, false, true)?;
+            assert!(
+                audit.errors == 0 && audit.warnings == 0,
+                "expected clean strict audit for roblox-3d export: {:?}",
+                audit.findings
+            );
+
+            // Re-exporting with --force must preserve learned memory.
+            let reexported = export_bundle(&opts)?;
+            let obs_after =
+                fs::read_to_string(reexported.export_path.join("memory/observations.jsonl"))?;
+            assert!(obs_after.contains("workflow/roblox-3d-foundry/stud-scale"));
         }
     }
     Ok(())

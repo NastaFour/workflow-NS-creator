@@ -1,12 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::proc::{
+    build_platform_command, run_command_with_timeout, sha256_hex, write_file_atomic,
+};
 use crate::schema::{validate_spec, SchemaError, WorkflowSpec};
 use crate::state::{
     append_event, check_circuit_breakers, load_run_state, now_ms, run_dir, save_run_state,
@@ -134,7 +136,9 @@ pub struct CompileStepEnvelope {
 }
 
 fn probe_command(exe: &str, version_arg: &str) -> ToolProbe {
-    match Command::new(exe).arg(version_arg).output() {
+    let args = [version_arg.to_string()];
+    let mut cmd = build_platform_command(exe, &args, None, None);
+    match run_command_with_timeout(&mut cmd, Duration::from_secs(5)) {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -358,6 +362,65 @@ fn extract_non_echo_coordinates(stdout: &str) -> Vec<String> {
     coords
 }
 
+/// Runs `safe_read.py` with explicit executable and script paths, timeout containment,
+/// flags placed before `--`, and strict exit-0 + JSON `verdict == "CLEAN"` verification.
+pub fn run_prompt_shield_with_paths(
+    py_exe: &str,
+    shield_path: &str,
+    target: &Path,
+) -> PromptShieldVerdict {
+    let target_str = target.to_string_lossy();
+    if target_str.trim().is_empty() {
+        return PromptShieldVerdict::Quarantined {
+            exit_code: 2,
+            coordinates: vec!["empty-target".to_string()],
+        };
+    }
+
+    let args = [
+        shield_path.to_string(),
+        "--paranoia".to_string(),
+        "9".to_string(),
+        "--decode-depth".to_string(),
+        "8".to_string(),
+        "--quarantine-strictness".to_string(),
+        "10".to_string(),
+        "--".to_string(),
+        target_str.to_string(),
+    ];
+    let mut cmd = build_platform_command(py_exe, &args, None, None);
+    match run_command_with_timeout(&mut cmd, Duration::from_secs(60)) {
+        Ok(out) => {
+            let code = out.status.code().unwrap_or(1);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if code == 0 {
+                let is_clean = serde_json::from_str::<Value>(&stdout)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("verdict")
+                            .and_then(Value::as_str)
+                            .map(|s| s == "CLEAN")
+                    })
+                    .unwrap_or(false);
+                if is_clean {
+                    return PromptShieldVerdict::Clean;
+                }
+            }
+            PromptShieldVerdict::Quarantined {
+                exit_code: code,
+                coordinates: extract_non_echo_coordinates(&stdout),
+            }
+        }
+        Err(err) if err.contains("timed out") => PromptShieldVerdict::Quarantined {
+            exit_code: 124,
+            coordinates: vec!["timeout:60s".to_string()],
+        },
+        Err(err) => PromptShieldVerdict::Unavailable {
+            warning: format!("Failed to invoke safe_read.py: {err}"),
+        },
+    }
+}
+
 /// Runs `NastaFour/prompt-shield` (`safe_read.py`) with maximum default paranoia dials.
 pub fn run_prompt_shield_scan(target: &Path) -> PromptShieldVerdict {
     let target_str = target.to_string_lossy();
@@ -392,51 +455,7 @@ pub fn run_prompt_shield_scan(target: &Path) -> PromptShieldVerdict {
     };
 
     let py_exe = python.path.as_deref().unwrap_or("python");
-    match Command::new(py_exe)
-        .args([
-            shield_path.as_str(),
-            "--paranoia",
-            "9",
-            "--decode-depth",
-            "8",
-            "--quarantine-strictness",
-            "10",
-            "--",
-            target_str.as_ref(),
-        ])
-        .output()
-    {
-        Ok(out) => {
-            let code = out.status.code().unwrap_or(1);
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            if code == 0 {
-                let is_clean = serde_json::from_str::<Value>(&stdout)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("verdict")
-                            .and_then(Value::as_str)
-                            .map(|s| s == "CLEAN")
-                    })
-                    .unwrap_or(false);
-                if is_clean {
-                    return PromptShieldVerdict::Clean;
-                }
-            }
-            PromptShieldVerdict::Quarantined {
-                exit_code: code,
-                coordinates: extract_non_echo_coordinates(&stdout),
-            }
-        }
-        Err(err) => PromptShieldVerdict::Unavailable {
-            warning: format!("Failed to invoke safe_read.py: {err}"),
-        },
-    }
-}
-
-fn sha256_hex(input: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    hex::encode(hasher.finalize())
+    run_prompt_shield_with_paths(py_exe, &shield_path, target)
 }
 
 fn xml_escape(input: &str) -> String {
@@ -574,7 +593,7 @@ impl NanoBananaClient {
             return Err(HostPortError::NonVisualDomain);
         }
 
-        let cache_key = sha256_hex(&format!("{}:{prompt}", kind.tag()));
+        let cache_key = sha256_hex(format!("{}:{prompt}", kind.tag()).as_bytes());
         let cache_dir = run_dir(appdata_dir, &state.run_id)
             .join("assets")
             .join("cache");
@@ -661,9 +680,8 @@ fn save_cursor(
     let dir = run_dir(appdata_dir, run_id);
     fs::create_dir_all(&dir)?;
     let path = cursor_path(appdata_dir, run_id);
-    let tmp = dir.join(format!("compile-cursor.{}.tmp", now_ms()));
-    fs::write(&tmp, serde_json::to_string_pretty(cursor)? + "\n")?;
-    fs::rename(&tmp, &path)?;
+    let body = serde_json::to_string_pretty(cursor)? + "\n";
+    write_file_atomic(&path, body.as_bytes())?;
     Ok(())
 }
 
@@ -718,6 +736,21 @@ pub fn compile_step(
     }
     let eta = static_eta_prior(&spec.pack);
 
+    if matches!(state.status, RunStatus::ReadyToExport | RunStatus::Exported) {
+        return Ok(CompileStepEnvelope {
+            status: "done".to_string(),
+            run_id: run_id.to_string(),
+            iter: state.current_iter,
+            next_action: Some(NextAction::ReadyToExport),
+            eta,
+            payload: json!({
+                "workflow_slug": spec.workflow_slug,
+                "visual": spec.visual,
+                "terminal_status": state.status,
+            }),
+        });
+    }
+
     let cursor_opt = load_cursor(appdata_dir, run_id)?;
     let Some(mut cursor) = cursor_opt else {
         let initial = CompileCursor {
@@ -754,6 +787,13 @@ pub fn compile_step(
     let resume = resume_payload.unwrap_or_else(|| json!({}));
     if let Some(toks) = resume.get("tokens_est").and_then(Value::as_u64) {
         state.budget_tokens_used = state.budget_tokens_used.saturating_add(toks);
+    }
+    if let Some(stalled) = resume.get("stalled").and_then(Value::as_bool) {
+        if stalled {
+            state.consecutive_stagnant_rounds = state.consecutive_stagnant_rounds.saturating_add(1);
+        } else {
+            state.consecutive_stagnant_rounds = 0;
+        }
     }
 
     let prev_phase = cursor.phase;

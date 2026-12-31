@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use tempfile::Builder;
 use thiserror::Error;
 
-use crate::schema::{CircuitBreakers, SchemaError};
+use crate::proc::write_file_atomic;
+use crate::schema::{pack_metadata, CircuitBreakers, SchemaError};
 
 #[derive(Debug, Error)]
 pub enum StateError {
@@ -95,31 +96,12 @@ pub struct StaticEtaPrior {
 }
 
 pub fn static_eta_prior(pack: &str) -> StaticEtaPrior {
-    match pack {
-        "web-localhost" => StaticEtaPrior {
-            pack: pack.to_string(),
-            compute_min_secs: 25,
-            compute_max_secs: 90,
-            expected_checkpoints: "1-2 HITL checkpoints".to_string(),
-        },
-        "assisted-external" => StaticEtaPrior {
-            pack: pack.to_string(),
-            compute_min_secs: 15,
-            compute_max_secs: 45,
-            expected_checkpoints: "user observation turnaround".to_string(),
-        },
-        "roblox-vfx" => StaticEtaPrior {
-            pack: pack.to_string(),
-            compute_min_secs: 45,
-            compute_max_secs: 180,
-            expected_checkpoints: "1-2 HITL checkpoints".to_string(),
-        },
-        _ => StaticEtaPrior {
-            pack: pack.to_string(),
-            compute_min_secs: 10,
-            compute_max_secs: 30,
-            expected_checkpoints: "1 HITL checkpoint".to_string(),
-        },
+    let meta = pack_metadata(pack);
+    StaticEtaPrior {
+        pack: pack.to_string(),
+        compute_min_secs: meta.compute_min_secs,
+        compute_max_secs: meta.compute_max_secs,
+        expected_checkpoints: meta.expected_checkpoints.to_string(),
     }
 }
 
@@ -148,10 +130,8 @@ pub fn save_run_state(appdata_dir: &Path, state: &RunState) -> Result<PathBuf, S
     let dir = run_dir(appdata_dir, &state.run_id);
     fs::create_dir_all(&dir)?;
     let path = dir.join("state.json");
-    let tmp = dir.join(format!("state.{}.tmp", now_ms()));
     let body = serde_json::to_string_pretty(state)? + "\n";
-    fs::write(&tmp, body)?;
-    fs::rename(&tmp, &path)?;
+    write_file_atomic(&path, body.as_bytes())?;
     Ok(path)
 }
 
@@ -189,9 +169,8 @@ pub fn record_issue(
     let dir = run_dir(appdata_dir, run_id);
     fs::create_dir_all(&dir)?;
     let path = dir.join("issues.json");
-    let tmp = dir.join(format!("issues.{}.tmp", now_ms()));
-    fs::write(&tmp, serde_json::to_string_pretty(&issues)? + "\n")?;
-    fs::rename(&tmp, &path)?;
+    let body = serde_json::to_string_pretty(&issues)? + "\n";
+    write_file_atomic(&path, body.as_bytes())?;
     Ok(issues)
 }
 
