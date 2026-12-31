@@ -658,5 +658,33 @@ fn compile_step_stagnation_breaker_and_terminal_idempotency(
         .path()
         .join("WorkflowCreator/runs/ready-idem/compile-cursor.json")
         .exists());
+
+    // Terminal Stagnated and FailedBudget fail closed before creating any cursor.
+    for (run_id, status) in [
+        ("stag-terminal", RunStatus::Stagnated),
+        ("budget-terminal", RunStatus::FailedBudget),
+    ] {
+        let term = RunState {
+            run_id: run_id.to_string(),
+            workflow_slug: spec.workflow_slug.clone(),
+            status,
+            current_iter: 1,
+            budget_tokens_used: 0,
+            nano_research_calls: 0,
+            nano_asset_calls: 0,
+            consecutive_stagnant_rounds: 0,
+            updated_at_ms: now_ms(),
+        };
+        workflow_creator::state::save_run_state(temp.path(), &term)?;
+        let res = compile_step(temp.path(), &spec, run_id, Some(json!({})));
+        assert!(
+            matches!(res, Err(HostPortError::CircuitBreaker(s)) if s == status),
+            "expected CircuitBreaker({status:?}) for {run_id}, got {res:?}"
+        );
+        assert!(!temp
+            .path()
+            .join(format!("WorkflowCreator/runs/{run_id}/compile-cursor.json"))
+            .exists());
+    }
     Ok(())
 }

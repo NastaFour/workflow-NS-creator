@@ -14,7 +14,9 @@ use workflow_creator::preview::{
     reap_stale_lease, save_preview_state, scrub_secret_env_vars, wait_ready_probe_since,
     write_lease, AdvisoryMutex, ContainedChild, PreviewLifecycleState, PreviewStateRecord,
 };
-use workflow_creator::proc::{build_platform_command, run_command_with_timeout};
+use workflow_creator::proc::{
+    deadline_after, run_command_with_timeout, try_build_platform_command,
+};
 use workflow_creator::review_ui::{
     load_finalists, run_headless_review, start_review_server, ReviewStatePayload,
 };
@@ -178,6 +180,26 @@ fn resolve_confined_evals_path(candidate: &Path) -> Result<PathBuf, anyhow::Erro
         );
     }
     Ok(canon_evals)
+}
+
+fn replace_placeholder_quoted(template: &str, placeholder: &str, value: &str) -> String {
+    let mut out = String::with_capacity(template.len() + value.len() + 2);
+    let mut rest = template;
+    while let Some(idx) = rest.find(placeholder) {
+        out.push_str(&rest[..idx]);
+        let before = out.chars().last();
+        let after = rest[idx + placeholder.len()..].chars().next();
+        if before == Some('"') && after == Some('"') {
+            out.push_str(value);
+        } else {
+            out.push('"');
+            out.push_str(value);
+            out.push('"');
+        }
+        rest = &rest[idx + placeholder.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn load_spec_file(path: &PathBuf) -> Result<WorkflowSpec, anyhow::Error> {
@@ -526,34 +548,52 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
             let ttl = Duration::from_secs(profile.ttl_secs.max(1));
             let mut probe_err: Option<String> = None;
             let mut child_exited_early = false;
-            if profile.ready_probe.kind == "log_glob" {
-                let deadline = Instant::now() + ttl;
-                loop {
-                    if child.has_exited() {
-                        child_exited_early = true;
+            let probe_deadline = deadline_after(ttl);
+            loop {
+                if child.has_exited() {
+                    child_exited_early = true;
+                    let code = child.exit_code();
+                    if profile.ready_probe.kind == "log_glob" {
                         let _ = read_log_deltas(&workdir, &profile.log_watch_globs, &watermarks)?;
-                        break;
                     }
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        probe_err = Some(format!(
+                    if let Some(rc) = code {
+                        if rc != 0 {
+                            probe_err =
+                                Some(format!("preview process exited early with code {rc}"));
+                        }
+                    } else if profile.ready_probe.kind != "log_glob" {
+                        probe_err =
+                            Some("preview process exited before ready probe succeeded".to_string());
+                    }
+                    break;
+                }
+                let remaining = probe_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    probe_err = Some(match profile.ready_probe.kind.as_str() {
+                        "log_glob" => format!(
                             "ready probe `log_glob` timed out: {}",
                             profile.log_watch_globs.join(", ")
-                        ));
-                        break;
-                    }
-                    let slice = remaining.min(Duration::from_millis(200));
-                    if wait_ready_probe_since(profile, &workdir, port, slice, Some(&watermarks))
-                        .await
-                        .is_ok()
-                    {
-                        break;
-                    }
+                        ),
+                        "http_get" => format!(
+                            "ready probe `http_get` timed out: {}",
+                            profile
+                                .ready_probe
+                                .url
+                                .as_deref()
+                                .unwrap_or("http://127.0.0.1:{port}/")
+                                .replace("{port}", &port.to_string())
+                        ),
+                        other => format!("ready probe `{other}` timed out: 127.0.0.1:{port}"),
+                    });
+                    break;
                 }
-            } else if let Err(err) =
-                wait_ready_probe_since(profile, &workdir, port, ttl, Some(&watermarks)).await
-            {
-                probe_err = Some(err.to_string());
+                let slice = remaining.min(Duration::from_millis(200));
+                if wait_ready_probe_since(profile, &workdir, port, slice, Some(&watermarks))
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
             }
 
             let out_dir = run_dir(&appdata, &run_id).join("preview-artifacts");
@@ -562,44 +602,57 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
             let mut artifacts = Vec::new();
             if probe_err.is_none() {
                 if let Some(capture_template) = &profile.capture_cmd {
+                    if let Ok(meta) = fs::symlink_metadata(&out_dir) {
+                        if !meta.file_type().is_symlink() && meta.is_dir() {
+                            fs::remove_dir_all(&out_dir)?;
+                        } else {
+                            fs::remove_file(&out_dir)?;
+                        }
+                    }
                     fs::create_dir_all(&out_dir)?;
-                    let expanded = capture_template
-                        .replace("{port}", &port.to_string())
-                        .replace("{workdir}", &workdir.to_string_lossy())
-                        .replace("{out_dir}", &out_dir.to_string_lossy());
+                    let port_str = port.to_string();
+                    let workdir_str = workdir.to_string_lossy();
+                    let out_dir_str = out_dir.to_string_lossy();
+                    let expanded = capture_template.replace("{port}", &port_str);
+                    let expanded = replace_placeholder_quoted(&expanded, "{workdir}", &workdir_str);
+                    let expanded = replace_placeholder_quoted(&expanded, "{out_dir}", &out_dir_str);
                     match parse_launch_cmd(&expanded, port) {
                         Ok((cap_exe, cap_args)) => {
                             let scrubbed = scrub_secret_env_vars(std::env::vars());
-                            let mut cmd = build_platform_command(
+                            match try_build_platform_command(
                                 &cap_exe,
                                 &cap_args,
                                 Some(&workdir),
                                 Some(&scrubbed),
-                            );
-                            match run_command_with_timeout(&mut cmd, ttl) {
-                                Ok(out) => {
-                                    capture_exit = Some(out.status.code().unwrap_or(1));
-                                    if out.status.success() {
-                                        if let Ok(entries) = fs::read_dir(&out_dir) {
-                                            for entry in entries.flatten() {
-                                                if entry.path().is_file() {
-                                                    artifacts.push(
-                                                        entry
-                                                            .file_name()
-                                                            .to_string_lossy()
-                                                            .to_string(),
-                                                    );
+                            ) {
+                                Ok(mut cmd) => match run_command_with_timeout(&mut cmd, ttl) {
+                                    Ok(out) => {
+                                        capture_exit = Some(out.status.code().unwrap_or(1));
+                                        if out.status.success() {
+                                            if let Ok(entries) = fs::read_dir(&out_dir) {
+                                                for entry in entries.flatten() {
+                                                    if entry.path().is_file() {
+                                                        artifacts.push(
+                                                            entry
+                                                                .file_name()
+                                                                .to_string_lossy()
+                                                                .to_string(),
+                                                        );
+                                                    }
                                                 }
+                                                artifacts.sort();
                                             }
-                                            artifacts.sort();
+                                        } else {
+                                            capture_error = Some(format!(
+                                                "capture_cmd exited with code {}",
+                                                out.status.code().unwrap_or(1)
+                                            ));
                                         }
-                                    } else {
-                                        capture_error = Some(format!(
-                                            "capture_cmd exited with code {}",
-                                            out.status.code().unwrap_or(1)
-                                        ));
                                     }
-                                }
+                                    Err(err) => {
+                                        capture_error = Some(err);
+                                    }
+                                },
                                 Err(err) => {
                                     capture_error = Some(err);
                                 }
@@ -675,6 +728,12 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
                     "Preview finished for {run_id} (pack={}, port={port}, pid={pid}, state={:?}, lease_kept={lease_kept})",
                     parsed_spec.pack, record.state
                 );
+                if let Some(ref err) = probe_err {
+                    eprintln!("probe_error: {err}");
+                }
+                if let Some(ref err) = capture_error {
+                    eprintln!("capture_error: {err}");
+                }
             }
             if probe_err.is_some() || capture_error.is_some() {
                 return Ok(1);
@@ -732,6 +791,10 @@ async fn run(cli: Cli) -> Result<u8, anyhow::Error> {
                 }
                 Err(ExportError::Schema(SchemaError::InvalidSlug(s))) => {
                     eprintln!("invalid slug: {s}");
+                    Ok(2)
+                }
+                Err(ExportError::InvalidRunId(bad)) => {
+                    eprintln!("invalid run_id: {bad}");
                     Ok(2)
                 }
                 Err(ExportError::Schema(err)) => {

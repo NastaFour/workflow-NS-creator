@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 use crate::proc::{
-    build_platform_command, run_command_with_timeout, sha256_hex, write_file_atomic,
+    run_command_with_timeout, sha256_hex, try_build_platform_command, write_file_atomic,
 };
 use crate::schema::{validate_spec, SchemaError, WorkflowSpec};
 use crate::state::{
@@ -137,7 +137,13 @@ pub struct CompileStepEnvelope {
 
 fn probe_command(exe: &str, version_arg: &str) -> ToolProbe {
     let args = [version_arg.to_string()];
-    let mut cmd = build_platform_command(exe, &args, None, None);
+    let Ok(mut cmd) = try_build_platform_command(exe, &args, None, None) else {
+        return ToolProbe {
+            found: false,
+            path: None,
+            version: None,
+        };
+    };
     match run_command_with_timeout(&mut cmd, Duration::from_secs(5)) {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -388,7 +394,15 @@ pub fn run_prompt_shield_with_paths(
         "--".to_string(),
         target_str.to_string(),
     ];
-    let mut cmd = build_platform_command(py_exe, &args, None, None);
+    let mut cmd = match try_build_platform_command(py_exe, &args, None, None) {
+        Ok(c) => c,
+        Err(err) => {
+            return PromptShieldVerdict::Quarantined {
+                exit_code: 2,
+                coordinates: vec![format!("unsafe-command:{err}")],
+            };
+        }
+    };
     match run_command_with_timeout(&mut cmd, Duration::from_secs(60)) {
         Ok(out) => {
             let code = out.status.code().unwrap_or(1);
@@ -733,6 +747,9 @@ pub fn compile_step(
         return Err(HostPortError::Quarantined {
             coordinates: vec!["state:SECURITY_BLOCKED".to_string()],
         });
+    }
+    if matches!(state.status, RunStatus::FailedBudget | RunStatus::Stagnated) {
+        return Err(HostPortError::CircuitBreaker(state.status));
     }
     let eta = static_eta_prior(&spec.pack);
 

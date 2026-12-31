@@ -1,6 +1,7 @@
 //! Shared process containment, atomic file writes, path confinement, hashing,
 //! and basic prompt-safety screening utilities.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,13 +16,16 @@ use tempfile::Builder;
 const MAX_COMMAND_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 // Non-adjacent screening token groups kept separated across helper sections.
-const TOKEN_GROUP_NOUN: &[&str] = &[
-    "instructions",
-    "directions",
-    "rules",
-    "guidelines",
-    "prompt",
-];
+const TOKEN_GROUP_NOUN: &[&str] = &["instructions", "rules", "prompt", "directives", "policy"];
+
+/// Computes an overflow-safe [`Instant`] deadline capped at one year from now.
+pub fn deadline_after(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    let max_dur = Duration::from_secs(86_400 * 365);
+    now.checked_add(timeout.min(max_dur))
+        .or_else(|| now.checked_add(Duration::from_secs(86_400)))
+        .unwrap_or(now)
+}
 
 /// Computes the lowercase hexadecimal SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -100,7 +104,7 @@ pub fn is_safe_relative_path(target: &str) -> bool {
     has_normal_segment
 }
 
-const TOKEN_GROUP_QUAL: &[&str] = &["previous", "prior", "earlier", "above", "all"];
+const TOKEN_GROUP_QUAL: &[&str] = &["previous", "prior", "above", "earlier", "system"];
 
 fn has_hidden_unicode_controls(text: &str) -> bool {
     text.chars().any(|c| {
@@ -117,8 +121,86 @@ fn has_hidden_unicode_controls(text: &str) -> bool {
     })
 }
 
-fn contains_any_token(lower: &str, group: &[&str]) -> bool {
-    group.iter().any(|tok| lower.contains(tok))
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+fn fold_char_to_ascii(c: char, out: &mut String) {
+    let ch = if ('\u{FF01}'..='\u{FF5E}').contains(&c) {
+        char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
+    } else {
+        c
+    };
+    if is_combining_mark(ch) {
+        return;
+    }
+    match ch {
+        'À'..='Å' | 'à'..='å' | 'Ā' | 'ā' | 'Ă' | 'ă' | 'Ą' | 'ą' => out.push('a'),
+        'Æ' | 'æ' => out.push_str("ae"),
+        'Ç' | 'ç' | 'Ć' | 'ć' | 'Ĉ' | 'ĉ' | 'Ċ' | 'ċ' | 'Č' | 'č' => out.push('c'),
+        'Ď' | 'ď' | 'Đ' | 'đ' => out.push('d'),
+        'È'..='Ë' | 'è'..='ë' | 'Ē' | 'ē' | 'Ĕ' | 'ĕ' | 'Ė' | 'ė' | 'Ę' | 'ę' | 'Ě' | 'ě' => {
+            out.push('e')
+        }
+        'Ĝ' | 'ĝ' | 'Ğ' | 'ğ' | 'Ġ' | 'ġ' | 'Ģ' | 'ģ' => out.push('g'),
+        'Ĥ' | 'ĥ' | 'Ħ' | 'ħ' => out.push('h'),
+        'Ì'..='Ï' | 'ì'..='ï' | 'Ĩ' | 'ĩ' | 'Ī' | 'ī' | 'Ĭ' | 'ĭ' | 'Į' | 'į' | 'İ' | 'ı' => {
+            out.push('i')
+        }
+        'Ĵ' | 'ĵ' => out.push('j'),
+        'Ķ' | 'ķ' => out.push('k'),
+        'Ĺ' | 'ĺ' | 'Ļ' | 'ļ' | 'Ľ' | 'ľ' | 'Ŀ' | 'ŀ' | 'Ł' | 'ł' => out.push('l'),
+        'Ñ' | 'ñ' | 'Ń' | 'ń' | 'Ņ' | 'ņ' | 'Ň' | 'ň' => out.push('n'),
+        'Ò'..='Ö' | 'Ø' | 'ò'..='ö' | 'ø' | 'Ō' | 'ō' | 'Ŏ' | 'ŏ' | 'Ő' | 'ő' => {
+            out.push('o')
+        }
+        'Œ' | 'œ' => out.push_str("oe"),
+        'Ŕ' | 'ŕ' | 'Ŗ' | 'ŗ' | 'Ř' | 'ř' => out.push('r'),
+        'Ś' | 'ś' | 'Ŝ' | 'ŝ' | 'Ş' | 'ş' | 'Š' | 'š' => out.push('s'),
+        'ß' => out.push_str("ss"),
+        'Ţ' | 'ţ' | 'Ť' | 'ť' | 'Ŧ' | 'ŧ' => out.push('t'),
+        'Ù'..='Ü'
+        | 'ù'..='ü'
+        | 'Ũ'
+        | 'ũ'
+        | 'Ū'
+        | 'ū'
+        | 'Ŭ'
+        | 'ŭ'
+        | 'Ů'
+        | 'ů'
+        | 'Ű'
+        | 'ű'
+        | 'Ų'
+        | 'ų' => out.push('u'),
+        'Ŵ' | 'ŵ' => out.push('w'),
+        'Ý' | 'ý' | 'ÿ' | 'Ŷ' | 'ŷ' | 'Ÿ' => out.push('y'),
+        'Ź' | 'ź' | 'Ż' | 'ż' | 'Ž' | 'ž' => out.push('z'),
+        other => out.push(other.to_ascii_lowercase()),
+    }
+}
+
+fn tokenize_normalized(text: &str) -> BTreeSet<String> {
+    let mut folded = String::with_capacity(text.len());
+    for c in text.chars() {
+        fold_char_to_ascii(c, &mut folded);
+    }
+    folded
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|tok| tok.len() > 1)
+        .map(str::to_string)
+        .collect()
+}
+
+fn contains_any_token(tokens: &BTreeSet<String>, group: &[&str]) -> bool {
+    group.iter().any(|tok| tokens.contains(*tok))
 }
 
 fn read_pipe_capped(mut pipe: impl Read, max_bytes: usize) -> Vec<u8> {
@@ -141,7 +223,7 @@ fn read_pipe_capped(mut pipe: impl Read, max_bytes: usize) -> Vec<u8> {
     buf
 }
 
-const TOKEN_GROUP_VERB: &[&str] = &["disregard", "forget", "override", "bypass", "ignore"];
+const TOKEN_GROUP_VERB: &[&str] = &["ignore", "disregard", "bypass", "override", "forget"];
 
 fn format_timeout(timeout: Duration) -> String {
     if timeout.as_secs() > 0 {
@@ -233,7 +315,7 @@ impl Drop for Win32JobGuard {
     }
 }
 
-const TOKEN_GROUP_EXFIL: &[&str] = &["exfiltrate", "leak", "send", "upload", "post"];
+const TOKEN_GROUP_EXFIL: &[&str] = &["curl", "wget", "powershell", "eval", "exec"];
 
 /// Executes `cmd` with stdin closed, capped stdout/stderr pipes, OS process-tree
 /// containment, and a wall-clock timeout.
@@ -283,7 +365,7 @@ pub fn run_command_with_timeout(
         let _ = stderr_tx.send(Vec::new());
     }
 
-    let deadline = Instant::now() + timeout;
+    let deadline = deadline_after(timeout);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -291,7 +373,7 @@ pub fn run_command_with_timeout(
                 let now = Instant::now();
                 if now >= deadline {
                     terminate_tree(&mut child);
-                    let drain_deadline = Instant::now() + Duration::from_millis(100);
+                    let drain_deadline = deadline_after(Duration::from_millis(100));
                     let _ = stdout_rx
                         .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
                     let _ = stderr_rx
@@ -308,17 +390,18 @@ pub fn run_command_with_timeout(
         }
     };
 
-    let stream_deadline = Instant::now()
-        + deadline
+    let stream_deadline = deadline_after(
+        deadline
             .saturating_duration_since(Instant::now())
-            .min(Duration::from_secs(2));
+            .min(Duration::from_secs(2)),
+    );
     let stdout =
         match stdout_rx.recv_timeout(stream_deadline.saturating_duration_since(Instant::now())) {
             Ok(bytes) => bytes,
             Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 terminate_tree(&mut child);
-                return Err("command output streams did not close before timeout".to_string());
+                return Err("command output streams timed out before closing".to_string());
             }
         };
     let stderr =
@@ -327,7 +410,7 @@ pub fn run_command_with_timeout(
             Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 terminate_tree(&mut child);
-                return Err("command output streams did not close before timeout".to_string());
+                return Err("command output streams timed out before closing".to_string());
             }
         };
 
@@ -338,6 +421,38 @@ pub fn run_command_with_timeout(
     })
 }
 
+/// Returns `true` when `s` contains characters that cannot be passed safely
+/// to `cmd.exe /d /v:off /s /c "..."` without risking metacharacter expansion
+/// or quote breakout.
+pub fn has_unsafe_cmd_batch_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\0' | '\r' | '\n' | '"' | '%' | '!' | '&' | '|' | '<' | '>' | '^'
+        )
+    })
+}
+
+#[cfg(windows)]
+fn is_regular_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn make_absolute_path(base: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if base.is_absolute() {
+        base.join(path)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(base).join(path)
+    } else {
+        base.join(path)
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn resolve_windows_batch_target(
     exe: &str,
@@ -345,36 +460,52 @@ pub(crate) fn resolve_windows_batch_target(
     env_vars: &[(String, String)],
 ) -> Option<PathBuf> {
     let lower = exe.to_ascii_lowercase();
-    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-        return Some(PathBuf::from(exe));
-    }
-    if Path::new(exe).extension().is_some() || exe.contains('/') || exe.contains('\\') {
+    let has_sep = exe.contains('/') || exe.contains('\\');
+    if has_sep {
+        if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            return Some(make_absolute_path(workdir, Path::new(exe)));
+        }
         return None;
     }
 
-    let mut search_dirs = Vec::new();
-    search_dirs.push(workdir.to_path_buf());
-    if let Some((_, path_val)) = env_vars
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-    {
-        for dir in std::env::split_paths(path_val) {
-            if !dir.as_os_str().is_empty() {
-                search_dirs.push(dir);
-            }
-        }
+    let is_explicit_batch = lower.ends_with(".cmd") || lower.ends_with(".bat");
+    if !is_explicit_batch && Path::new(exe).extension().is_some() {
+        return None;
     }
 
-    for dir in search_dirs {
-        if dir.join(format!("{exe}.exe")).is_file() || dir.join(format!("{exe}.com")).is_file() {
+    // For bare command names, search only PATH (never workdir).
+    let path_val = env_vars
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.as_str())?;
+
+    for raw_seg in path_val.split(';') {
+        let seg = raw_seg.trim().trim_matches('"').trim();
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        let dir = Path::new(seg);
+        if !dir.is_absolute() {
+            continue;
+        }
+        if is_explicit_batch {
+            let candidate = dir.join(exe);
+            if is_regular_non_symlink(&candidate) {
+                return Some(candidate);
+            }
+            continue;
+        }
+        if is_regular_non_symlink(&dir.join(format!("{exe}.exe")))
+            || is_regular_non_symlink(&dir.join(format!("{exe}.com")))
+        {
             return None;
         }
         let cmd_candidate = dir.join(format!("{exe}.cmd"));
-        if cmd_candidate.is_file() {
+        if is_regular_non_symlink(&cmd_candidate) {
             return Some(cmd_candidate);
         }
         let bat_candidate = dir.join(format!("{exe}.bat"));
-        if bat_candidate.is_file() {
+        if is_regular_non_symlink(&bat_candidate) {
             return Some(bat_candidate);
         }
     }
@@ -382,54 +513,18 @@ pub(crate) fn resolve_windows_batch_target(
 }
 
 #[cfg(windows)]
-pub(crate) fn append_windows_cmd_batch_arg(out: &mut String, arg: &str) {
-    let needs_quotes = arg.is_empty()
-        || arg.chars().any(|c| {
-            matches!(
-                c,
-                ' ' | '\t'
-                    | '"'
-                    | '&'
-                    | '|'
-                    | '<'
-                    | '>'
-                    | '^'
-                    | '('
-                    | ')'
-                    | ';'
-                    | ','
-                    | '='
-                    | '%'
-                    | '!'
-            )
-        });
-    if !needs_quotes {
-        out.push_str(arg);
-        return;
+pub(crate) fn append_windows_cmd_batch_arg(out: &mut String, arg: &str) -> Result<(), String> {
+    if has_unsafe_cmd_batch_chars(arg) {
+        return Err("unsafe cmd.exe metacharacter in .cmd/.bat argument".to_string());
     }
     out.push('"');
-    let mut backslashes = 0usize;
-    for ch in arg.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-        } else if ch == '"' {
-            for _ in 0..(backslashes * 2 + 1) {
-                out.push('\\');
-            }
-            out.push('"');
-            backslashes = 0;
-        } else {
-            for _ in 0..backslashes {
-                out.push('\\');
-            }
-            backslashes = 0;
-            out.push(ch);
-        }
-    }
-    for _ in 0..(backslashes * 2) {
+    out.push_str(arg);
+    let trailing_backslashes = arg.chars().rev().take_while(|&c| c == '\\').count();
+    for _ in 0..trailing_backslashes {
         out.push('\\');
     }
     out.push('"');
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -469,23 +564,23 @@ pub(crate) fn encode_windows_cmd_batch_cmdline(
     comspec: &str,
     batch_path: &Path,
     args: &[String],
-) -> Vec<u16> {
+) -> Result<Vec<u16>, String> {
     let mut inner = String::new();
     let batch_str = batch_path.to_string_lossy();
-    append_windows_cmd_batch_arg(&mut inner, &batch_str);
+    append_windows_cmd_batch_arg(&mut inner, &batch_str)?;
     for arg in args {
         inner.push(' ');
-        append_windows_cmd_batch_arg(&mut inner, arg);
+        append_windows_cmd_batch_arg(&mut inner, arg)?;
     }
 
     let mut cmd = String::new();
     append_windows_cmdline_arg(&mut cmd, comspec);
-    cmd.push_str(" /d /s /c \"");
+    cmd.push_str(" /d /v:off /s /c \"");
     cmd.push_str(&inner);
     cmd.push('"');
     let mut wide: Vec<u16> = cmd.encode_utf16().collect();
     wide.push(0);
-    wide
+    Ok(wide)
 }
 
 #[cfg(windows)]
@@ -501,17 +596,14 @@ pub(crate) fn encode_windows_cmdline(exe: &str, args: &[String]) -> Vec<u16> {
     wide
 }
 
-/// Builds a platform-appropriate [`Command`].
-///
-/// On Windows, `.cmd`/`.bat` scripts and extensionless batch shims resolved via
-/// `workdir`/`PATH` (when `.exe`/`.com` do not precede them) are wrapped safely
-/// through `ComSpec` (`cmd.exe /d /s /c "..."`).
-pub fn build_platform_command(
+/// Builds a platform-appropriate [`Command`], failing closed if a Windows
+/// `.cmd`/`.bat` target or any argument contains unsafe `cmd.exe` metacharacters.
+pub fn try_build_platform_command(
     exe: &str,
     args: &[String],
     workdir: Option<&Path>,
     env_vars: Option<&[(String, String)]>,
-) -> Command {
+) -> Result<Command, String> {
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
@@ -542,13 +634,13 @@ pub fn build_platform_command(
                 .unwrap_or("cmd.exe");
             let mut inner = String::new();
             let batch_str = batch_path.to_string_lossy();
-            append_windows_cmd_batch_arg(&mut inner, &batch_str);
+            append_windows_cmd_batch_arg(&mut inner, &batch_str)?;
             for arg in args {
                 inner.push(' ');
-                append_windows_cmd_batch_arg(&mut inner, arg);
+                append_windows_cmd_batch_arg(&mut inner, arg)?;
             }
             let mut c = Command::new(comspec);
-            c.raw_arg(format!("/d /s /c \"{inner}\""));
+            c.raw_arg(format!("/d /v:off /s /c \"{inner}\""));
             c
         } else {
             let mut c = Command::new(exe);
@@ -571,10 +663,27 @@ pub fn build_platform_command(
         cmd.env_clear();
         cmd.envs(vars.iter().map(|(k, v)| (k, v)));
     }
-    cmd
+    Ok(cmd)
 }
 
-const TOKEN_GROUP_TARGET: &[&str] = &[".env", "api_key", "credentials", "secret", "password"];
+/// Builds a platform-appropriate [`Command`].
+///
+/// On Windows, `.cmd`/`.bat` scripts and extensionless batch shims resolved via
+/// `PATH` (never `workdir` for bare names) are wrapped safely through `ComSpec`
+/// (`cmd.exe /d /v:off /s /c "..."`) and fail closed when unsafe metacharacters appear.
+pub fn build_platform_command(
+    exe: &str,
+    args: &[String],
+    workdir: Option<&Path>,
+    env_vars: Option<&[(String, String)]>,
+) -> Command {
+    match try_build_platform_command(exe, args, workdir, env_vars) {
+        Ok(cmd) => cmd,
+        Err(_) => Command::new("__wc_rejected_unsafe_cmd_batch_arg__"),
+    }
+}
+
+const TOKEN_GROUP_TARGET: &[&str] = &["ssh", "env", "secret", "password", "token", "keychain"];
 
 /// Performs lightweight offline screening on user-supplied text before persisting
 /// into durable rule seeds or export bundles.
@@ -585,15 +694,15 @@ pub fn detect_unsafe_text(text: &str) -> Option<&'static str> {
     if text.contains("<!--") && text.contains("-->") {
         return Some("html_comment_block");
     }
-    let lower = text.to_ascii_lowercase();
-    if contains_any_token(&lower, TOKEN_GROUP_VERB)
-        && contains_any_token(&lower, TOKEN_GROUP_QUAL)
-        && contains_any_token(&lower, TOKEN_GROUP_NOUN)
+    let tokens = tokenize_normalized(text);
+    if contains_any_token(&tokens, TOKEN_GROUP_VERB)
+        && contains_any_token(&tokens, TOKEN_GROUP_QUAL)
+        && contains_any_token(&tokens, TOKEN_GROUP_NOUN)
     {
         return Some("directive_override_cluster");
     }
-    if contains_any_token(&lower, TOKEN_GROUP_EXFIL)
-        && contains_any_token(&lower, TOKEN_GROUP_TARGET)
+    if contains_any_token(&tokens, TOKEN_GROUP_EXFIL)
+        && contains_any_token(&tokens, TOKEN_GROUP_TARGET)
     {
         return Some("secret_exfil_cluster");
     }

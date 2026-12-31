@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -15,16 +14,17 @@ use crate::host_port::{
 };
 use crate::proc::{
     detect_unsafe_text, is_safe_relative_path, rename_with_retry, run_command_with_timeout,
-    sha256_hex, write_file_atomic,
+    sha256_hex, try_build_platform_command, write_file_atomic,
 };
 use crate::review_ui::{is_valid_candidate_id, ApprovedRuleSeed};
 use crate::schema::{
-    resolve_os_appdata_dir, validate_antigravity_plugin_json, validate_skill_frontmatter,
-    validate_spec, EvalCase, EvalsSpec, ExportedConfig, ExternalPluginManifest, ManifestFileEntry,
-    ObservationProvenance, ObservationRecord, PluginAuthor, PluginJsonAllowed, SchemaError,
-    SecurityReceipt, ValidationMeta, WorkflowManifest, WorkflowSpec,
+    is_valid_kebab_slug, resolve_os_appdata_dir, validate_antigravity_plugin_json,
+    validate_skill_frontmatter, validate_spec, EvalCase, EvalsSpec, ExportedConfig,
+    ExternalPluginManifest, ManifestFileEntry, ObservationProvenance, ObservationRecord,
+    PluginAuthor, PluginJsonAllowed, SchemaError, SecurityReceipt, ValidationMeta,
+    WorkflowManifest, WorkflowSpec,
 };
-use crate::state::{now_ms, run_dir};
+use crate::state::{is_valid_run_id, now_ms, run_dir};
 
 const EMBED_INSTALL_MJS: &str = include_str!("../install.mjs");
 const EMBED_LOGO_SVG: &str = include_str!("../assets/logo.svg");
@@ -52,6 +52,8 @@ pub struct SecurityFinding {
 pub enum ExportError {
     #[error("schema error: {0}")]
     Schema(#[from] SchemaError),
+    #[error("invalid run_id: {0}")]
+    InvalidRunId(String),
     #[error("SECURITY_BLOCKED: {0:?}")]
     SecurityBlocked(Vec<SecurityFinding>),
     #[error("export target already exists: {0} (pass --force to overwrite)")]
@@ -110,6 +112,18 @@ pub struct AuditReport {
     pub warnings: usize,
     pub pass: bool,
     pub findings: Vec<AuditFinding>,
+}
+
+fn read_regular_file_utf8(path: &Path) -> Result<Option<String>, std::io::Error> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    fs::read_to_string(path).map(Some)
 }
 
 fn current_utc_rfc3339() -> String {
@@ -355,6 +369,15 @@ pub fn scan_bundle_static(
                     message: err.to_string(),
                 });
             }
+            if parsed.get("name").and_then(serde_json::Value::as_str) != Some(expected_slug) {
+                findings.push(SecurityFinding {
+                    rule_id: "PLUGIN-JSON-SLUG-MISMATCH".to_string(),
+                    rel_path: rel.clone(),
+                    message: format!(
+                        "plugin.json name does not match expected workflow slug `{expected_slug}`"
+                    ),
+                });
+            }
         }
 
         if rel == format!("skills/{expected_slug}/SKILL.md") && is_valid_utf8 {
@@ -432,7 +455,7 @@ node skills/{slug}/scripts/_kernel/verify-floors.mjs --json\n\
 node skills/{slug}/scripts/_kernel/memory.mjs inspect --json\n\
 node skills/{slug}/scripts/_kernel/memory.mjs search \"<query>\" --anti-anchors --json\n\
 node skills/{slug}/scripts/_kernel/memory.mjs save --topic-key \"<key>\" --title \"<title>\" --layer floor_invariant --content \"<lesson>\"\n\
-node skills/{slug}/scripts/_kernel/memory.mjs teach --file \"<lesson.md>\"\n\
+node skills/{slug}/scripts/_kernel/memory.mjs teach --file \"<lessons.json>\"\n\
 node skills/{slug}/scripts/_kernel/memory.mjs consolidate\n\
 node skills/{slug}/scripts/_kernel/memory.mjs forget \"<topic_key>\"\n\
 node skills/{slug}/scripts/_kernel/memory.mjs freeze\n\
@@ -510,9 +533,14 @@ fn run_external_gates_with_doctor(
     if doc.node.found {
         let node_exe = doc.node.path.as_deref().unwrap_or("node");
         if let Some(spector) = &doc.skills_gv.skill_spector {
-            let mut cmd = Command::new(node_exe);
-            cmd.args([spector.as_str(), staging_str.as_ref(), "--strict"]);
-            match run_command_with_timeout(&mut cmd, EXTERNAL_SCANNER_TIMEOUT) {
+            let args = [
+                spector.to_string(),
+                staging_str.to_string(),
+                "--strict".to_string(),
+            ];
+            match try_build_platform_command(node_exe, &args, None, None)
+                .and_then(|mut cmd| run_command_with_timeout(&mut cmd, EXTERNAL_SCANNER_TIMEOUT))
+            {
                 Ok(out) => {
                     let code = out.status.code().unwrap_or(1);
                     spector_exit = Some(code);
@@ -578,9 +606,15 @@ fn run_external_gates_with_doctor(
 
     if doc.agy.found {
         let agy_exe = doc.agy.path.as_deref().unwrap_or("agy");
-        let mut cmd = Command::new(agy_exe);
-        cmd.args(["plugin", "validate", staging_str.as_ref(), "--strict"]);
-        match run_command_with_timeout(&mut cmd, EXTERNAL_SCANNER_TIMEOUT) {
+        let args = [
+            "plugin".to_string(),
+            "validate".to_string(),
+            staging_str.to_string(),
+            "--strict".to_string(),
+        ];
+        match try_build_platform_command(agy_exe, &args, None, None)
+            .and_then(|mut cmd| run_command_with_timeout(&mut cmd, EXTERNAL_SCANNER_TIMEOUT))
+        {
             Ok(out) => {
                 agy_ok = out.status.success();
                 if !agy_ok {
@@ -723,6 +757,33 @@ fn check_no_symlinks_recursive(
     Ok(())
 }
 
+fn copy_bundle_no_symlinks(
+    root: &Path,
+    src_dir: &Path,
+    dst_dir: &Path,
+    symlinks: &mut Vec<String>,
+) -> Result<(), std::io::Error> {
+    fs::create_dir_all(dst_dir)?;
+    for entry in fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if meta.file_type().is_symlink() {
+            symlinks.push(rel);
+        } else if meta.is_dir() {
+            copy_bundle_no_symlinks(root, &path, &dst_dir.join(entry.file_name()), symlinks)?;
+        } else if meta.is_file() {
+            fs::copy(&path, dst_dir.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
 fn copy_candidate_subdir(
     src_root: &Path,
     dst_root: &Path,
@@ -746,12 +807,18 @@ fn copy_candidate_subdir(
             }]));
         }
         if meta.is_dir() {
-            if skip_dir_name == Some(name.as_str()) {
+            if skip_dir_name
+                .map(|skip| name.eq_ignore_ascii_case(skip))
+                .unwrap_or(false)
+            {
                 continue;
             }
             copy_candidate_subdir(&path, &dst_root.join(&name), None, None)?;
         } else if meta.is_file() {
-            if skip_file_name == Some(name.as_str()) {
+            if skip_file_name
+                .map(|skip| name.eq_ignore_ascii_case(skip))
+                .unwrap_or(false)
+            {
                 continue;
             }
             fs::copy(&path, dst_root.join(&name))?;
@@ -765,7 +832,18 @@ fn resolve_candidate_overlay_dir(
     from_dir: Option<&Path>,
 ) -> Result<Option<PathBuf>, ExportError> {
     if let Some(dir) = from_dir {
-        if !dir.is_dir() {
+        let meta = match fs::symlink_metadata(dir) {
+            Ok(m) => m,
+            Err(_) => return Err(ExportError::InvalidSourceDir(dir.to_path_buf())),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(ExportError::SecurityBlocked(vec![SecurityFinding {
+                rule_id: "SYMLINK-FORBIDDEN".to_string(),
+                rel_path: ".".to_string(),
+                message: "candidate source directory must not be a symlink".to_string(),
+            }]));
+        }
+        if !meta.is_dir() {
             return Err(ExportError::InvalidSourceDir(dir.to_path_buf()));
         }
         return Ok(Some(dir.to_path_buf()));
@@ -774,10 +852,7 @@ fn resolve_candidate_overlay_dir(
         return Ok(None);
     };
     let feedback_path = run_dir(&appdata, run_id).join("feedback.json");
-    if !feedback_path.is_file() {
-        return Ok(None);
-    }
-    let Ok(raw) = fs::read_to_string(&feedback_path) else {
+    let Ok(Some(raw)) = read_regular_file_utf8(&feedback_path) else {
         return Ok(None);
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -789,12 +864,31 @@ fn resolve_candidate_overlay_dir(
     if !is_valid_candidate_id(winner_id) {
         return Ok(None);
     }
-    let cand_dir = run_dir(&appdata, run_id).join("candidates").join(winner_id);
-    if cand_dir.is_dir() {
-        Ok(Some(cand_dir))
-    } else {
-        Ok(None)
+    let candidates_dir = run_dir(&appdata, run_id).join("candidates");
+    let cand_dir = candidates_dir.join(winner_id);
+    let Ok(meta) = fs::symlink_metadata(&cand_dir) else {
+        return Ok(None);
+    };
+    if meta.file_type().is_symlink() {
+        return Err(ExportError::SecurityBlocked(vec![SecurityFinding {
+            rule_id: "SYMLINK-FORBIDDEN".to_string(),
+            rel_path: winner_id.to_string(),
+            message: "winning candidate directory must not be a symlink".to_string(),
+        }]));
     }
+    if !meta.is_dir() {
+        return Ok(None);
+    }
+    let canon_candidates = fs::canonicalize(&candidates_dir)?;
+    let canon_cand = fs::canonicalize(&cand_dir)?;
+    if !canon_cand.starts_with(&canon_candidates) {
+        return Err(ExportError::SecurityBlocked(vec![SecurityFinding {
+            rule_id: "SYMLINK-FORBIDDEN".to_string(),
+            rel_path: winner_id.to_string(),
+            message: "winning candidate directory escapes candidates root".to_string(),
+        }]));
+    }
+    Ok(Some(canon_cand))
 }
 
 fn overlay_candidate(
@@ -803,6 +897,14 @@ fn overlay_candidate(
     slug: &str,
     evals: &mut EvalsSpec,
 ) -> Result<(), ExportError> {
+    let top_meta = fs::symlink_metadata(cand_dir)?;
+    if top_meta.file_type().is_symlink() {
+        return Err(ExportError::SecurityBlocked(vec![SecurityFinding {
+            rule_id: "SYMLINK-FORBIDDEN".to_string(),
+            rel_path: ".".to_string(),
+            message: "symlinks are forbidden in candidate overlay".to_string(),
+        }]));
+    }
     let mut symlinks = Vec::new();
     check_no_symlinks_recursive(cand_dir, cand_dir, &mut symlinks)?;
     if !symlinks.is_empty() {
@@ -860,13 +962,23 @@ fn overlay_candidate(
     };
     if let Some(evals_path) = cand_evals_path {
         let raw = fs::read_to_string(&evals_path)?;
-        if let Ok(cand_evals) = serde_json::from_str::<EvalsSpec>(&raw) {
-            let mut existing_ids: BTreeSet<String> =
-                evals.cases.iter().map(|c| c.id.clone()).collect();
-            for case in cand_evals.cases {
-                if existing_ids.insert(case.id.clone()) {
-                    evals.cases.push(case);
+        let cand_evals: EvalsSpec = serde_json::from_str(&raw)?;
+        let mut existing_ids: BTreeSet<String> = evals.cases.iter().map(|c| c.id.clone()).collect();
+        for case in cand_evals.cases {
+            if let Some(ref target) = case.target {
+                if !is_safe_relative_path(target) {
+                    return Err(ExportError::SecurityBlocked(vec![SecurityFinding {
+                        rule_id: "EVAL-UNSAFE-TARGET".to_string(),
+                        rel_path: "evals/evals.json".to_string(),
+                        message: format!(
+                            "candidate eval case `{}` has unsafe target path `{target}`",
+                            case.id
+                        ),
+                    }]));
                 }
+            }
+            if existing_ids.insert(case.id.clone()) {
+                evals.cases.push(case);
             }
         }
     }
@@ -906,7 +1018,29 @@ fn seed_approved_rules_into_observations(
         let Ok(seed) = serde_json::from_str::<ApprovedRuleSeed>(trimmed) else {
             continue;
         };
-        if seed.topic_key.trim().is_empty()
+        let obs_type = if seed.r#type.is_empty() {
+            "pattern"
+        } else {
+            seed.r#type.as_str()
+        };
+        let obs_layer = if seed.layer.is_empty() {
+            "floor_invariant"
+        } else {
+            seed.layer.as_str()
+        };
+        let valid_type = matches!(
+            obs_type,
+            "decision" | "bugfix" | "architecture" | "pattern" | "preference"
+        );
+        let valid_layer = matches!(
+            obs_layer,
+            "floor_invariant" | "approved_preset" | "anti_anchor" | "aesthetic_motif"
+        );
+        if !valid_type
+            || !valid_layer
+            || seed.topic_key.trim().is_empty()
+            || detect_unsafe_text(obs_type).is_some()
+            || detect_unsafe_text(obs_layer).is_some()
             || detect_unsafe_text(&seed.topic_key).is_some()
             || detect_unsafe_text(&seed.title).is_some()
             || detect_unsafe_text(&seed.content).is_some()
@@ -923,16 +1057,8 @@ fn seed_approved_rules_into_observations(
             workflow_slug: slug.to_string(),
             topic_key: seed.topic_key,
             title: seed.title,
-            r#type: if seed.r#type.is_empty() {
-                "pattern".to_string()
-            } else {
-                seed.r#type
-            },
-            layer: if seed.layer.is_empty() {
-                "floor_invariant".to_string()
-            } else {
-                seed.layer
-            },
+            r#type: obs_type.to_string(),
+            layer: obs_layer.to_string(),
             motif_tags: Vec::new(),
             scope: "workflow".to_string(),
             content: seed.content.clone(),
@@ -963,7 +1089,7 @@ fn load_existing_manifest(bundle_dir: &Path, slug: &str) -> Option<WorkflowManif
         .join(slug)
         .join("references")
         .join("workflow.manifest.json");
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = read_regular_file_utf8(&path).ok()??;
     serde_json::from_str(&raw).ok()
 }
 
@@ -972,14 +1098,28 @@ fn write_manifest_preserving_meta(
     slug: &str,
     file_paths: &[(String, PathBuf)],
     existing: Option<&WorkflowManifest>,
+    preserve_receipt: bool,
 ) -> Result<PathBuf, ExportError> {
     let now_utc = current_utc_rfc3339();
     let files = build_manifest_entries(bundle_dir, slug, file_paths)?;
     let (created_by, validation, security_receipt) = match existing {
-        Some(prev) => (
+        Some(prev) if preserve_receipt => (
             prev.created_by.clone(),
             prev.validation.clone(),
             prev.security_receipt.clone(),
+        ),
+        Some(prev) => (
+            prev.created_by.clone(),
+            ValidationMeta {
+                agy_validated: false,
+                validated_agy_version: None,
+            },
+            SecurityReceipt {
+                scanner_mode: "builtin_only".to_string(),
+                skill_spector_exit: None,
+                prompt_shield_exit: None,
+                audited_at_utc: now_utc.clone(),
+            },
         ),
         None => (
             format!("workflow-creator@{}", env!("CARGO_PKG_VERSION")),
@@ -1022,6 +1162,9 @@ pub fn export_bundle_from(
     opts: &ExportOptions,
     from_dir: Option<&Path>,
 ) -> Result<ExportResult, ExportError> {
+    if !is_valid_run_id(&opts.run_id) {
+        return Err(ExportError::InvalidRunId(opts.run_id.clone()));
+    }
     let spec_raw = fs::read_to_string(&opts.spec_path)?;
     let spec: WorkflowSpec = serde_json::from_str(&spec_raw)?;
     validate_spec(&spec)?;
@@ -1031,10 +1174,53 @@ pub fn export_bundle_from(
     let final_dest = opts.target_dir.join(slug);
 
     if opts.update_scripts {
-        if !final_dest.join("plugin.json").is_file() {
+        let dest_meta = match fs::symlink_metadata(&final_dest) {
+            Ok(m) => m,
+            Err(_) => return Err(ExportError::InvalidBundle(final_dest)),
+        };
+        if dest_meta.file_type().is_symlink() {
+            return Err(ExportError::SecurityBlocked(vec![SecurityFinding {
+                rule_id: "SYMLINK-FORBIDDEN".to_string(),
+                rel_path: ".".to_string(),
+                message: "bundle root must not be a symlink".to_string(),
+            }]));
+        }
+        if !dest_meta.is_dir() {
             return Err(ExportError::InvalidBundle(final_dest));
         }
-        let skill_kernel = final_dest
+        let plugin_json_path = final_dest.join("plugin.json");
+        let plugin_raw = read_regular_file_utf8(&plugin_json_path)?
+            .ok_or_else(|| ExportError::InvalidBundle(final_dest.clone()))?;
+        let plugin_val: serde_json::Value = serde_json::from_str(&plugin_raw)?;
+        if plugin_val.get("name").and_then(serde_json::Value::as_str) != Some(slug.as_str()) {
+            return Err(ExportError::SecurityBlocked(vec![SecurityFinding {
+                rule_id: "PLUGIN-JSON-SLUG-MISMATCH".to_string(),
+                rel_path: "plugin.json".to_string(),
+                message: format!("plugin.json name does not match expected workflow slug `{slug}`"),
+            }]));
+        }
+
+        let staging = Builder::new()
+            .prefix(".wc-update-")
+            .tempdir_in(&opts.target_dir)?;
+        let sroot = staging.path();
+
+        let mut copy_symlinks = Vec::new();
+        copy_bundle_no_symlinks(&final_dest, &final_dest, sroot, &mut copy_symlinks)?;
+        if !copy_symlinks.is_empty() {
+            copy_symlinks.sort();
+            let sym_findings = copy_symlinks
+                .into_iter()
+                .map(|rel| SecurityFinding {
+                    rule_id: "SYMLINK-FORBIDDEN".to_string(),
+                    rel_path: rel,
+                    message: "symlinks are forbidden in export bundles".to_string(),
+                })
+                .collect();
+            return Err(ExportError::SecurityBlocked(sym_findings));
+        }
+
+        let skill_kernel = sroot
             .join("skills")
             .join(slug)
             .join("scripts")
@@ -1045,17 +1231,19 @@ pub fn export_bundle_from(
             skill_kernel.join("verify-floors.mjs"),
             EMBED_VERIFY_FLOORS_MJS,
         )?;
-        fs::write(final_dest.join("install.mjs"), EMBED_INSTALL_MJS)?;
+        fs::write(sroot.join("install.mjs"), EMBED_INSTALL_MJS)?;
         let mut files_written = 3 + write_pack_scripts(&skill_kernel, &spec.pack)?;
 
-        let findings = scan_bundle_static(&final_dest, slug)?;
+        strip_python_bytecode(sroot)?;
+
+        let findings = scan_bundle_static(sroot, slug)?;
         if !findings.is_empty() {
             return Err(ExportError::SecurityBlocked(findings));
         }
 
         let mut file_paths = Vec::new();
         let mut symlinks = Vec::new();
-        collect_bundle_files(&final_dest, &final_dest, &mut file_paths, &mut symlinks)?;
+        collect_bundle_files(sroot, sroot, &mut file_paths, &mut symlinks)?;
         if !symlinks.is_empty() {
             symlinks.sort();
             let sym_findings = symlinks
@@ -1070,9 +1258,21 @@ pub fn export_bundle_from(
         }
         file_paths.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let existing_manifest = load_existing_manifest(&final_dest, slug);
-        write_manifest_preserving_meta(&final_dest, slug, &file_paths, existing_manifest.as_ref())?;
+        let existing_manifest = load_existing_manifest(sroot, slug);
+        write_manifest_preserving_meta(
+            sroot,
+            slug,
+            &file_paths,
+            existing_manifest.as_ref(),
+            false,
+        )?;
         files_written += 1;
+
+        let staging_dir = staging.keep();
+        if let Err(err) = commit_staged_dir(&staging_dir, &final_dest, true) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
 
         return Ok(ExportResult {
             workflow_slug: slug.clone(),
@@ -1080,10 +1280,7 @@ pub fn export_bundle_from(
             mode: "update_scripts".to_string(),
             scanner_mode: "builtin_only".to_string(),
             files_written,
-            agy_validated: existing_manifest
-                .as_ref()
-                .map(|m| m.validation.agy_validated)
-                .unwrap_or(false),
+            agy_validated: false,
         });
     }
 
@@ -1213,18 +1410,22 @@ pub fn export_bundle_from(
     // Preserve existing memory files on --force and seed approved rules.
     let mut obs_content = String::new();
     if opts.force && final_dest.exists() {
-        let prev_obs = final_dest.join("memory/observations.jsonl");
-        if let Ok(meta) = fs::symlink_metadata(&prev_obs) {
-            if meta.is_file() {
-                obs_content = fs::read_to_string(&prev_obs)?;
+        let prev_mem_dir = final_dest.join("memory");
+        let mem_dir_ok = fs::symlink_metadata(&prev_mem_dir)
+            .map(|m| !m.file_type().is_symlink() && m.is_dir())
+            .unwrap_or(false);
+        if mem_dir_ok {
+            let prev_obs = prev_mem_dir.join("observations.jsonl");
+            if let Ok(Some(content)) = read_regular_file_utf8(&prev_obs) {
+                obs_content = content;
             }
-        }
-        let prev_state = final_dest.join("memory/state.json");
-        if let Ok(meta) = fs::symlink_metadata(&prev_state) {
-            if meta.is_file() {
-                let bytes = fs::read(&prev_state)?;
-                fs::create_dir_all(sroot.join("memory"))?;
-                fs::write(sroot.join("memory/state.json"), bytes)?;
+            let prev_state = prev_mem_dir.join("state.json");
+            if let Ok(meta) = fs::symlink_metadata(&prev_state) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    let bytes = fs::read(&prev_state)?;
+                    fs::create_dir_all(sroot.join("memory"))?;
+                    fs::write(sroot.join("memory/state.json"), bytes)?;
+                }
             }
         }
     }
@@ -1355,21 +1556,23 @@ pub fn audit_bundle(
     fix_manifest: bool,
     strict: bool,
 ) -> Result<AuditReport, ExportError> {
-    if !bundle_dir.is_dir() {
+    let dir_meta = match fs::symlink_metadata(bundle_dir) {
+        Ok(m) => m,
+        Err(_) => return Err(ExportError::InvalidBundle(bundle_dir.to_path_buf())),
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return Err(ExportError::InvalidBundle(bundle_dir.to_path_buf()));
     }
     let plugin_json_path = bundle_dir.join("plugin.json");
-    if !plugin_json_path.is_file() {
-        return Err(ExportError::InvalidBundle(bundle_dir.to_path_buf()));
-    }
-    let plugin_raw = fs::read_to_string(&plugin_json_path)?;
+    let plugin_raw = read_regular_file_utf8(&plugin_json_path)?
+        .ok_or_else(|| ExportError::InvalidBundle(bundle_dir.to_path_buf()))?;
     let plugin_val: serde_json::Value = serde_json::from_str(&plugin_raw)?;
     let slug = plugin_val
         .get("name")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("")
         .to_string();
-    if slug.is_empty() {
+    if !is_valid_kebab_slug(&slug) {
         return Err(ExportError::InvalidBundle(bundle_dir.to_path_buf()));
     }
 
@@ -1443,14 +1646,14 @@ pub fn audit_bundle(
                         });
                     }
                     Some(actual_sha) if actual_sha != &entry.sha256 => {
+                        let expected_short: String = entry.sha256.chars().take(12).collect();
+                        let actual_short: String = actual_sha.chars().take(12).collect();
                         manifest_findings.push(AuditFinding {
                             check: "manifest_integrity".to_string(),
                             severity: AuditSeverity::Error,
                             rel_path: entry.rel_path.clone(),
                             message: format!(
-                                "sha256 mismatch (expected {}, got {})",
-                                &entry.sha256[..12.min(entry.sha256.len())],
-                                &actual_sha[..12.min(actual_sha.len())]
+                                "sha256 mismatch (expected {expected_short}, got {actual_short})"
                             ),
                         });
                     }
@@ -1481,11 +1684,13 @@ pub fn audit_bundle(
             });
             findings.extend(manifest_findings);
         } else {
+            let hashes_clean = manifest_findings.is_empty();
             write_manifest_preserving_meta(
                 bundle_dir,
                 &slug,
                 &file_paths,
                 existing_manifest.as_ref(),
+                hashes_clean,
             )?;
             manifest_updated = true;
         }
@@ -1504,8 +1709,9 @@ pub fn audit_bundle(
     ));
     for rel in [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"] {
         let p = bundle_dir.join(rel);
-        let ver = fs::read_to_string(&p)
+        let ver = read_regular_file_utf8(&p)
             .ok()
+            .flatten()
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
             .and_then(|v| {
                 v.get("version")
@@ -1516,7 +1722,7 @@ pub fn audit_bundle(
     }
     let skill_md_rel = format!("skills/{slug}/SKILL.md");
     let skill_md_path = bundle_dir.join(&skill_md_rel);
-    let skill_md_text = fs::read_to_string(&skill_md_path).ok();
+    let skill_md_text = read_regular_file_utf8(&skill_md_path).ok().flatten();
     let skill_ver = skill_md_text
         .as_deref()
         .and_then(extract_skill_metadata_version);
@@ -1582,8 +1788,7 @@ pub fn audit_bundle(
 
     // Check 4a: Memory JSONL health.
     let obs_path = bundle_dir.join("memory/observations.jsonl");
-    if obs_path.is_file() {
-        let raw = fs::read_to_string(&obs_path)?;
+    if let Some(raw) = read_regular_file_utf8(&obs_path)? {
         let mut corrupt_lines = 0usize;
         let mut seen_topics = BTreeSet::new();
         let mut dup_topics = 0usize;
@@ -1594,10 +1799,17 @@ pub fn audit_bundle(
             }
             match serde_json::from_str::<serde_json::Value>(trimmed) {
                 Ok(val) => {
-                    if let Some(topic) = val.get("topic_key").and_then(serde_json::Value::as_str) {
+                    let topic_opt = val
+                        .as_object()
+                        .and_then(|obj| obj.get("topic_key"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|t| !t.trim().is_empty());
+                    if let Some(topic) = topic_opt {
                         if !seen_topics.insert(topic.to_string()) {
                             dup_topics += 1;
                         }
+                    } else {
+                        corrupt_lines += 1;
                     }
                 }
                 Err(_) => {
@@ -1625,8 +1837,7 @@ pub fn audit_bundle(
 
     // Check 4b: Dual-mode evals/evals.json target confinement & existence check.
     let evals_path = bundle_dir.join("evals/evals.json");
-    if evals_path.is_file() {
-        let raw = fs::read_to_string(&evals_path)?;
+    if let Some(raw) = read_regular_file_utf8(&evals_path)? {
         match serde_json::from_str::<EvalsSpec>(&raw) {
             Err(err) => {
                 findings.push(AuditFinding {
@@ -1640,19 +1851,21 @@ pub fn audit_bundle(
                 let canon_bundle = fs::canonicalize(bundle_dir)?;
                 let skill_root = bundle_dir.join("skills").join(&slug);
                 let canon_skill_root = fs::canonicalize(&skill_root).ok();
-                let skill_prefix = format!("skills/{slug}/");
+                let skill_prefix_fwd = format!("skills/{slug}/");
+                let skill_prefix_bwd = format!("skills\\{slug}\\");
 
                 for case in &evals_spec.cases {
-                    let Some(target) = case.target.as_deref() else {
+                    let Some(raw_target) = case.target.as_deref() else {
                         continue;
                     };
-                    if !is_safe_relative_path(target) {
+                    let target = raw_target.trim();
+                    if !is_safe_relative_path(raw_target) {
                         findings.push(AuditFinding {
                             check: "memory_and_evals".to_string(),
                             severity: AuditSeverity::Error,
                             rel_path: "evals/evals.json".to_string(),
                             message: format!(
-                                "eval case `{}` has unsafe target path `{target}`",
+                                "eval case `{}` has unsafe target path `{raw_target}`",
                                 case.id
                             ),
                         });
@@ -1677,8 +1890,11 @@ pub fn audit_bundle(
                             ),
                         });
                     }
+                    let stripped_opt = target
+                        .strip_prefix(&skill_prefix_fwd)
+                        .or_else(|| target.strip_prefix(&skill_prefix_bwd));
                     if let (Some(stripped), Some(ref canon_skill)) =
-                        (target.strip_prefix(&skill_prefix), &canon_skill_root)
+                        (stripped_opt, &canon_skill_root)
                     {
                         let flat_candidate = skill_root.join(stripped);
                         let flat_ok = if flat_candidate.exists() {
@@ -1730,6 +1946,7 @@ pub fn audit_bundle(
 mod tests {
     use super::*;
     use crate::host_port::{SkillsGvPaths, ToolProbe};
+    use std::process::Command;
     use std::time::Instant;
 
     fn empty_doctor() -> DoctorReport {

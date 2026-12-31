@@ -232,6 +232,28 @@ async fn review_ui_enforces_host_token_and_path_traversal_guards(
         .await?;
     assert_eq!(bad_fb.status(), StatusCode::BAD_REQUEST);
 
+    // Invalid winner_id (path traversal / punctuation) -> 400 with descriptive message
+    let bad_winner_fb = client
+        .post(format!("{base}/__api/feedback"))
+        .header("X-WC-Token", &server.token)
+        .json(&json!({
+            "winner_id": "../escape",
+            "feedback_scope": "workflow_rule",
+            "notes": "safe",
+            "active_human_review_ms": 100,
+            "request_another_round": false
+        }))
+        .send()
+        .await?;
+    assert_eq!(bad_winner_fb.status(), StatusCode::BAD_REQUEST);
+    let bad_winner_body = bad_winner_fb.text().await?;
+    assert!(
+        bad_winner_body.contains("winner_id")
+            && bad_winner_body.contains("feedback_scope")
+            && bad_winner_body.contains("safe-text"),
+        "unexpected 400 body: {bad_winner_body}"
+    );
+
     // Valid feedback -> 200 and persists feedback.json
     let ok_fb = client
         .post(format!("{base}/__api/feedback"))

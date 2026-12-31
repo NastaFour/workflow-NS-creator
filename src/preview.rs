@@ -11,7 +11,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::proc::write_file_atomic;
+use crate::proc::{deadline_after, write_file_atomic};
 #[cfg(windows)]
 use crate::proc::{
     encode_windows_cmd_batch_cmdline, encode_windows_cmdline, resolve_windows_batch_target,
@@ -113,6 +113,8 @@ fn is_secret_env_key(key: &str) -> bool {
             | "GITHUB_TOKEN"
             | "GH_TOKEN"
             | "GOOGLE_APPLICATION_CREDENTIALS"
+            | "DATABASE_URL"
+            | "REDIS_URL"
     ) {
         return true;
     }
@@ -121,7 +123,12 @@ fn is_secret_env_key(key: &str) -> bool {
     }
     upper.ends_with("_API_KEY")
         || upper.ends_with("_SECRET")
+        || upper.ends_with("_SECRET_KEY")
+        || upper.ends_with("_PRIVATE_KEY")
+        || upper.ends_with("_ACCESS_KEY")
+        || upper.ends_with("_CREDENTIALS")
         || upper.ends_with("_TOKEN")
+        || upper.ends_with("_AUTHTOKEN")
         || upper.ends_with("_PASSWORD")
 }
 
@@ -440,7 +447,7 @@ fn terminate_pid_best_effort(pid: u32, expected_creation_time: &str) -> Result<b
             return Err(PreviewError::Io(err));
         }
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = deadline_after(Duration::from_secs(2));
     while Instant::now() < deadline {
         if !is_process_alive_with_creation_time(pid, expected_creation_time) {
             return Ok(true);
@@ -462,6 +469,7 @@ pub struct ContainedChild {
     pid: u32,
     kill_on_cleanup: bool,
     terminated: bool,
+    cached_exit_code: Option<i32>,
     #[cfg(windows)]
     job_handle: isize,
 }
@@ -499,6 +507,7 @@ impl ContainedChild {
                 child,
                 kill_on_cleanup,
                 terminated: false,
+                cached_exit_code: None,
             })
         }
     }
@@ -563,6 +572,7 @@ impl ContainedChild {
                     )));
                 }
                 encode_windows_cmd_batch_cmdline(comspec, &batch_path, args)
+                    .map_err(PreviewError::InvalidCommand)?
             } else {
                 encode_windows_cmdline(exe, args)
             };
@@ -652,6 +662,7 @@ impl ContainedChild {
                 pid: pi.dwProcessId,
                 kill_on_cleanup,
                 terminated: false,
+                cached_exit_code: None,
                 job_handle,
             })
         }
@@ -687,23 +698,69 @@ impl ContainedChild {
         }
     }
 
-    pub fn has_exited(&mut self) -> bool {
+    pub fn exit_code(&mut self) -> Option<i32> {
+        if self.cached_exit_code.is_some() {
+            return self.cached_exit_code;
+        }
         #[cfg(windows)]
         {
-            use windows_sys::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
-            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+            use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
             if self.terminated || self.process_handle == 0 {
-                return true;
+                return self.cached_exit_code;
             }
             // SAFETY: `self.process_handle` is a valid live handle owned by this struct.
-            unsafe { WaitForSingleObject(self.process_handle as HANDLE, 0) != WAIT_TIMEOUT }
+            unsafe {
+                let h = self.process_handle as HANDLE;
+                if WaitForSingleObject(h, 0) == WAIT_OBJECT_0 {
+                    let mut code: u32 = 0;
+                    if GetExitCodeProcess(h, &mut code) != 0 {
+                        self.cached_exit_code = Some(code as i32);
+                    }
+                }
+            }
+            self.cached_exit_code
         }
         #[cfg(not(windows))]
         {
             if self.terminated {
+                return self.cached_exit_code;
+            }
+            if let Ok(Some(status)) = self.child.try_wait() {
+                self.cached_exit_code = status.code().or(Some(1));
+            }
+            self.cached_exit_code
+        }
+    }
+
+    pub fn has_exited(&mut self) -> bool {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+            use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+            if self.terminated || self.process_handle == 0 || self.cached_exit_code.is_some() {
                 return true;
             }
-            matches!(self.child.try_wait(), Ok(Some(_)))
+            // SAFETY: `self.process_handle` is a valid live handle owned by this struct.
+            unsafe {
+                let h = self.process_handle as HANDLE;
+                if WaitForSingleObject(h, 0) == WAIT_OBJECT_0 {
+                    let mut code: u32 = 0;
+                    if GetExitCodeProcess(h, &mut code) != 0 {
+                        self.cached_exit_code = Some(code as i32);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if self.terminated || self.cached_exit_code.is_some() {
+                return true;
+            }
+            self.exit_code().is_some()
         }
     }
 
@@ -1151,7 +1208,7 @@ struct GuardFileLock {
 
 impl GuardFileLock {
     fn acquire(path: &Path, mutex_name: &str, timeout: Duration) -> Result<Self, PreviewError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
 
         #[cfg(windows)]
         {
@@ -1394,7 +1451,7 @@ pub async fn wait_ready_probe_since(
     timeout: Duration,
     watermarks: Option<&BTreeMap<String, LogWatermark>>,
 ) -> Result<(), PreviewError> {
-    let deadline = Instant::now() + timeout;
+    let deadline = deadline_after(timeout);
     match profile.ready_probe.kind.as_str() {
         "tcp_connect" => {
             let addr = SocketAddr::from(([127, 0, 0, 1], port));

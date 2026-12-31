@@ -358,7 +358,7 @@ pub fn load_finalists(
 }
 
 fn validate_feedback(sub: &FeedbackSubmission) -> bool {
-    !sub.winner_id.trim().is_empty()
+    is_valid_candidate_id(&sub.winner_id)
         && matches!(
             sub.feedback_scope.as_str(),
             "exemplar_tweak" | "workflow_rule"
@@ -379,7 +379,7 @@ async fn handle_feedback(
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": "winner_id must be non-empty and feedback_scope must be exemplar_tweak or workflow_rule"
+                "error": "winner_id must be a valid candidate identifier (ASCII alphanumeric, '-', or '_'), feedback_scope must be exemplar_tweak or workflow_rule, and fields must pass safe-text checks"
             })),
         )
             .into_response();
